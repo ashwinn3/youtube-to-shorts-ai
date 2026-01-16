@@ -3,9 +3,19 @@
 import os
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List, Dict
+import logging
+
+try:
+    import ffmpeg
+except ImportError:
+    ffmpeg = None
 
 from .utils import ensure_dir, sanitize_filename, format_timestamp
+
+# Filler words to remove by default
+DEFAULT_FILLER_WORDS = ["um", "uh", "ah", "hmm", "like"]
+
 
 
 class Clipper:
@@ -138,6 +148,167 @@ class Clipper:
         # Return median center to avoid outliers/jitters
         return int(np.median(centers))
 
+    def process_transcript_for_cuts(
+        self,
+        transcript: Dict,
+        start_time: float,
+        end_time: float,
+        filler_words: List[str] = None,
+        max_silence: float = 0.3,
+        padding: float = 0.1
+    ) -> List[tuple[float, float]]:
+        """
+        Identify time segments to keep, removing fillers and shortening silence.
+        
+        Args:
+            transcript: Full transcript object
+            start_time: Clip start time
+            end_time: Clip end time
+            filler_words: List of words to remove
+            max_silence: Max allowed silence between words before cutting (seconds)
+            padding: Padding to add around kept words (seconds)
+            
+        Returns:
+            List of (start, end) tuples to keep.
+        """
+        if filler_words is None:
+            filler_words = DEFAULT_FILLER_WORDS
+            
+        # 1. Flatten and filter words
+        segments = transcript.get('segments', [])
+        words = []
+        for seg in segments:
+            for w in seg.get('words', []):
+                # Check if word is in the clip range
+                if w['end'] < start_time or w['start'] > end_time:
+                    continue
+                    
+                # Check if it's a filler
+                text = w.get('word', w.get('text', '')).strip().lower()
+                # Remove punctuation for check
+                clean_text = ''.join(c for c in text if c.isalnum())
+                
+                if clean_text in filler_words:
+                    continue
+                    
+                words.append(w)
+        
+        if not words:
+            # Fallback: keep whole range if no words found
+            return [(start_time, end_time)]
+
+        # 2. Group words into segments
+        keep_segments = []
+        
+        # Start with the first word
+        # Handle start boundary
+        current_start = max(start_time, words[0]['start'] - padding)
+        current_end = words[0]['end'] + padding
+        
+        for w in words[1:]:
+            w_start = w['start'] - padding
+            w_end = w['end'] + padding
+            
+            # Distance between end of previous and start of current
+            gap = w_start - current_end
+            
+            if gap <= max_silence:
+                # Merge: close enough (or overlapping due to padding)
+                current_end = max(current_end, w_end)
+            else:
+                # Gap is large, finalize current segment
+                keep_segments.append((current_start, current_end))
+                current_start = w_start
+                current_end = w_end
+
+        # Append last
+        keep_segments.append((current_start, current_end))
+        
+        # 3. Clamp and Validate
+        final_segments = []
+        for s, e in keep_segments:
+            s = max(start_time, s)
+            e = min(end_time, e)
+            if e > s:
+                final_segments.append((s, e))
+                
+        return final_segments
+
+    def _render_jump_cuts(
+        self,
+        video_path: Path,
+        segments: List[tuple[float, float]],
+        output_path: Path,
+        vertical: bool = True,
+        target_x: int = -1
+    ):
+        """Render the video using ffmpeg-python to concat segments."""
+        if not ffmpeg:
+            raise ImportError("ffmpeg-python is required for jump cuts")
+
+        # Create input stream
+        input_stream = ffmpeg.input(str(video_path))
+        
+        # Create Split streams (Audio + Video)
+        # We need N copies of video and N copies of audio?
+        # Standard way is to reuse input_stream strictly for trimming?
+        # ffmpeg-python allows reusing the input object.
+        
+        vid_streams = []
+        aud_streams = []
+        
+        for s, e in segments:
+            duration = e - s
+            # Trim Video
+            v = input_stream.video.trim(start=s, end=e).setpts('PTS-STARTPTS')
+            vid_streams.append(v)
+            
+            # Trim Audio
+            a = input_stream.audio.filter_('atrim', start=s, end=e).filter_('asetpts', 'PTS-STARTPTS')
+            aud_streams.append(a)
+            
+        # Concat
+        # v=1, a=1 means 1 video stream output, 1 audio stream output
+        joined = ffmpeg.concat(*[s for pair in zip(vid_streams, aud_streams) for s in pair], v=1, a=1)
+        out_v = joined.node[0]
+        out_a = joined.node[1]
+        
+        # Apply Vertical Crop if needed
+        # Note: We apply crop AFTER concat. 
+        # The crop X calculation was based on original video.
+        # This assumes the subject is roughly in the same X position throughout the segments.
+        if vertical:
+            if target_x == -1:
+                crop_x_expr = "(iw-ow)/2"
+            else:
+                crop_x_expr = f"{target_x} - ow/2"
+                
+            # Crop to 9:16
+            # crop=w=ih*(9/16):h=ih:x=...
+            # We construct the filter string or use ffmpeg params
+            # ffmpeg-python crop: (x, y, width, height)
+            # This is tricky with dynamic expressions.
+            # Use .filter('crop', w=..., h=..., x=...)
+            out_v = out_v.filter('crop', w='ih*(9/16)', h='ih', x=crop_x_expr)
+            out_v = out_v.filter('scale', 1080, 1920)
+
+        # Output
+        output = ffmpeg.output(
+            out_v, 
+            out_a, 
+            str(output_path), 
+            vcodec='libx264', 
+            preset='fast', 
+            crf=23, 
+            acodec='aac', 
+            audio_bitrate='128k', 
+            movflags='+faststart'
+        )
+        
+        print(f"Rendering jump cuts to {output_path.name}...")
+        output.run(overwrite_output=True, quiet=True)
+
+
     def extract_clip(
         self,
         video_path: str,
@@ -146,6 +317,7 @@ class Clipper:
         output_name: str,
         vertical: bool = True,
         add_padding: float = 0.5,
+        transcript: Optional[Dict] = None,
     ) -> str:
         """
         Extract a clip from a video.
@@ -171,6 +343,29 @@ class Clipper:
 
         safe_name = sanitize_filename(output_name)
         output_path = self.output_dir / f"{safe_name}.mp4"
+
+        if transcript:
+            # Jump Cut Logic
+            # No padding added to start/end passed effectively? 
+            # Or should we respect add_padding for the overall clip boundaries?
+            # Let's apply add_padding to the outer bounds.
+            start = max(0, start_seconds - add_padding)
+            end = end_seconds + add_padding # Duration calc not needed here directly
+            
+            # Calculate segments
+            segments = self.process_transcript_for_cuts(transcript, start, end)
+            
+            if segments:
+                 # Check facial recognition on the WHOLE range to find best X
+                 # (Optimization: could check just the kept segments, but simple is ok)
+                 target_x = self._get_crop_center(video_path, start, end)
+                 
+                 try:
+                     self._render_jump_cuts(video_path, segments, output_path, vertical, target_x)
+                     return str(output_path)
+                 except Exception as e:
+                     print(f"Jump cut rendering failed: {e}. Falling back to standard clip.")
+                     # Fall through to standard logic
 
         # Build FFmpeg command
         cmd = [
@@ -243,6 +438,7 @@ class Clipper:
         clips_data: dict | list,
         video_name: str = "video",
         vertical: bool = True,
+        transcript: Optional[Dict] = None,
     ) -> list[dict]:
         """
         Extract all clips from alpha finder analysis.
@@ -273,6 +469,7 @@ class Clipper:
                     end_seconds=clip['end_seconds'],
                     output_name=output_name,
                     vertical=vertical,
+                    transcript=transcript,
                 )
 
                 results.append({
