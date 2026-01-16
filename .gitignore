@@ -1,0 +1,29 @@
+# Dependencies
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.Python
+*.egg-info/
+
+# Environment
+.env
+.local.env
+
+# Downloads and outputs (large files)
+downloads/
+output/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Whisper models (cached)
+*.pt
+
+# Temporary files
+*.tmp
+*.log
