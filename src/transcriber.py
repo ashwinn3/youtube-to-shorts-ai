@@ -37,7 +37,12 @@ class Transcriber:
         """Lazy load the Whisper model."""
         if self._model is None:
             print(f"Loading Whisper model '{self.model_name}'...")
-            self._model = whisper.load_model(self.model_name)
+            
+            # Use a local 'models' directory for caching to prevent re-downloads
+            model_root = Path(os.getcwd()) / "models"
+            model_root.mkdir(exist_ok=True)
+            
+            self._model = whisper.load_model(self.model_name, download_root=str(model_root))
         return self._model
 
     def transcribe(

@@ -74,6 +74,9 @@ Remember to output valid JSON only, no other text."""
 
         print(f"Analyzing transcript with {self.model}...")
 
+        # o-series models (reasoning models) restrict temperature to 1
+        temperature = 1.0 if self.model.startswith("o") else 0.7
+
         response = self.client.chat.completions.create(
             model=self.model,
             messages=[
@@ -81,7 +84,7 @@ Remember to output valid JSON only, no other text."""
                 {"role": "user", "content": user_prompt}
             ],
             response_format={"type": "json_object"},
-            temperature=0.7,
+            temperature=temperature,
         )
 
         # Parse response
