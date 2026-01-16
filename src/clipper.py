@@ -14,6 +14,130 @@ class Clipper:
     def __init__(self, output_dir: str = "./output"):
         self.output_dir = ensure_dir(output_dir)
 
+    def _get_crop_center(self, video_path: Path, start: float, end: float) -> int:
+        """
+        Determine the best X-coordinate for cropping by detecting faces.
+        Returns the X-coordinate of the center of the crop.
+        """
+        try:
+            import cv2
+            import mediapipe as mp
+            import numpy as np
+        except ImportError:
+            print("Warning: mediapipe/opencv/numpy not installed. Falling back to center crop.")
+            return -1
+
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            return -1
+
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        
+        # Validate video properties
+        if width <= 0 or fps <= 0:
+            cap.release()
+            return -1
+
+        # Calculate crop width (9:16 aspect ratio based on height)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        crop_width = int(height * 9 / 16)
+        
+        # Sampling settings
+        sample_rate = 0.5  # Sample every 0.5 seconds
+        frame_interval = int(fps * sample_rate)
+        if frame_interval < 1: frame_interval = 1
+        
+        start_frame = int(start * fps)
+        end_frame = int(end * fps)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        
+        # Ensure we don't go out of bounds
+        end_frame = min(end_frame, total_frames)
+
+        centers = []
+        
+        centers = []
+        
+        # Use OpenCV Haar Cascades
+        # Using 'alt2' which is generally more accurate than 'default' for front faces.
+        try:
+            cascade_path_alt2 = cv2.data.haarcascades + 'haarcascade_frontalface_alt2.xml'
+            cascade_path_default = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+            cascade_path_profile = cv2.data.haarcascades + 'haarcascade_profileface.xml'
+            
+            face_cascade = cv2.CascadeClassifier(cascade_path_alt2)
+            profile_cascade = cv2.CascadeClassifier(cascade_path_profile)
+            
+            if face_cascade.empty():
+                print("Warning: Could not load alt2 haarcascade, trying default")
+                face_cascade = cv2.CascadeClassifier(cascade_path_default)
+            
+            if face_cascade.empty():
+                print("Error: Could not load any face haarcascade")
+                return width // 2
+                
+        except AttributeError:
+             print("Error: cv2.data not found")
+             return width // 2
+
+        current_frame = start_frame
+        cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame)
+        
+        while current_frame < end_frame:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            # Convert to Gray for Haar
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            
+            # 1. Try frontal face (alt2)
+            # minNeighbors=5 (higher = less false positives)
+            # minSize=(min_h, min_h) to ignore small noise
+            min_dim = int(min(height, width) * 0.1)  # Face must be at least 10% of screen
+            
+            faces = face_cascade.detectMultiScale(
+                gray, 
+                scaleFactor=1.1, 
+                minNeighbors=5, 
+                minSize=(min_dim, min_dim)
+            )
+
+            # 2. If no frontal face, try profile (side view)
+            if len(faces) == 0:
+                 faces = profile_cascade.detectMultiScale(
+                    gray, 
+                    scaleFactor=1.1, 
+                    minNeighbors=5, 
+                    minSize=(min_dim, min_dim)
+                )
+
+            if len(faces) > 0:
+                # Find largest face
+                max_area = 0
+                best_center = width // 2
+                
+                for (x, y, w, h) in faces:
+                    area = w * h
+                    if area > max_area:
+                        max_area = area
+                        best_center = x + w // 2
+                
+                centers.append(best_center)
+
+            # Skip frames
+            current_frame += frame_interval
+            cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame)
+
+        cap.release()
+
+        if not centers:
+            return width // 2
+
+        # Return median center to avoid outliers/jitters
+        return int(np.median(centers))
+
     def extract_clip(
         self,
         video_path: str,
@@ -58,10 +182,40 @@ class Clipper:
         ]
 
         if vertical:
-            # Crop to 9:16 vertical format (center crop)
-            # This takes the center portion of the video
+            # Smart Crop Logic
+            # 1. Determine crop X position
+            target_x = self._get_crop_center(video_path, start, start + duration)
+            
+            # If failed (-1), default to center
+            if target_x == -1:
+                # We can't know width here easily without probing. 
+                # But we can use FFmpeg exp logic: (iw-ow)/2
+                crop_x_expr = "(iw-ow)/2"
+            else:
+                # Calculate safe crop X
+                # We need input width (iw) to clamp, but we don't have it unless we probe.
+                # However, we parsed it in _get_crop_center.
+                # If we returned a valid int, likely valid.
+                # But to be safe in FFmpeg expression, we can use exact value.
+                # Crop width is ih*(9/16).
+                # x = target_x - (ow/2)
+                # We can pass raw integer but we must be careful.
+                # Let's simply output the expression: `x`
+                # But we need to ensure x is valid.
+                
+                # Let's rely on ffmpeg clamping or use min/max in python if we knew width.
+                # Since we opened the video in _get_crop_center, we technically know width.
+                # But we didn't save it. 
+                # Let's simply output the center X and let ffmpeg do the `x - w/2` logic.
+                
+                # Actually, simpler: write the expression using the fixed integer target_x
+                # x = target_x - (h * 9/16) / 2
+                # We can write: crop=w=ih*(9/16):h=ih:x=<TARGET_X> - ow/2
+                crop_x_expr = f"{target_x} - ow/2"
+
+            # Crop to 9:16 vertical format
             cmd.extend([
-                '-vf', 'crop=ih*9/16:ih,scale=1080:1920',
+                '-vf', f'crop=w=ih*(9/16):h=ih:x={crop_x_expr},scale=1080:1920',
             ])
 
         # Output settings
