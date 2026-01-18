@@ -33,10 +33,9 @@ class Downloader:
         safe_title = filename or sanitize_filename(title)
         output_path = self.output_dir / f"{safe_title}.mp4"
 
-        # Download options - use format that doesn't require merging if ffmpeg unavailable
+        # Download options - prefer H.264 (avc1) for maximum compatibility
         ydl_opts = {
-            # Try best combined format first, fall back to best single format
-            'format': 'best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best',
+            'format': 'bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[vcodec^=avc1]/best',
             'outtmpl': str(self.output_dir / f"{safe_title}.%(ext)s"),
             'merge_output_format': 'mp4',
             'quiet': False,

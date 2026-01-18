@@ -73,6 +73,7 @@ def process_video(
     llm_model: str = "gpt-4o",
     vertical: bool = True,
     max_clips: int = 5,
+    add_captions: bool = True,
 ) -> dict:
     """
     Process a video through the full pipeline.
@@ -132,6 +133,8 @@ def process_video(
         clips_data=clips_result,
         video_name=video_name,
         vertical=vertical,
+        transcript=transcript,
+        add_captions=add_captions,
     )
 
     # Step 6: Generate Summary
@@ -225,6 +228,11 @@ Examples:
         action="store_true",
         help="Don't crop to vertical 9:16 format",
     )
+    parser.add_argument(
+        "--no-caption",
+        action="store_true",
+        help="Don't add TikTok-style captions to clips",
+    )
 
     args = parser.parse_args()
 
@@ -250,6 +258,7 @@ Examples:
                     llm_model=args.llm_model,
                     vertical=not args.no_vertical,
                     max_clips=args.max_clips,
+                    add_captions=not args.no_caption,
                 )
             except Exception as e:
                 print(f"Error processing {url}: {e}")
@@ -264,6 +273,7 @@ Examples:
             llm_model=args.llm_model,
             vertical=not args.no_vertical,
             max_clips=args.max_clips,
+            add_captions=not args.no_caption,
         )
 
     else:

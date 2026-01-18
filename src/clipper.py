@@ -12,6 +12,7 @@ except ImportError:
     ffmpeg = None
 
 from .utils import ensure_dir, sanitize_filename, format_timestamp
+from .captioner import Captioner
 
 # Filler words to remove by default
 DEFAULT_FILLER_WORDS = ["um", "uh", "ah", "hmm", "like"]
@@ -23,6 +24,7 @@ class Clipper:
 
     def __init__(self, output_dir: str = "./output"):
         self.output_dir = ensure_dir(output_dir)
+        self.captioner = Captioner()
 
     def _get_crop_center(self, video_path: Path, start: float, end: float) -> int:
         """
@@ -240,7 +242,7 @@ class Clipper:
         segments: List[tuple[float, float]],
         output_path: Path,
         vertical: bool = True,
-        target_x: int = -1
+        target_x: int = -1,
     ):
         """Render the video using ffmpeg-python to concat segments."""
         if not ffmpeg:
@@ -274,21 +276,12 @@ class Clipper:
         out_a = joined.node[1]
         
         # Apply Vertical Crop if needed
-        # Note: We apply crop AFTER concat. 
-        # The crop X calculation was based on original video.
-        # This assumes the subject is roughly in the same X position throughout the segments.
         if vertical:
             if target_x == -1:
                 crop_x_expr = "(iw-ow)/2"
             else:
                 crop_x_expr = f"{target_x} - ow/2"
                 
-            # Crop to 9:16
-            # crop=w=ih*(9/16):h=ih:x=...
-            # We construct the filter string or use ffmpeg params
-            # ffmpeg-python crop: (x, y, width, height)
-            # This is tricky with dynamic expressions.
-            # Use .filter('crop', w=..., h=..., x=...)
             out_v = out_v.filter('crop', w='ih*(9/16)', h='ih', x=crop_x_expr)
             out_v = out_v.filter('scale', 1080, 1920)
 
@@ -318,6 +311,7 @@ class Clipper:
         vertical: bool = True,
         add_padding: float = 0.5,
         transcript: Optional[Dict] = None,
+        add_captions: bool = True,
     ) -> str:
         """
         Extract a clip from a video.
@@ -345,24 +339,36 @@ class Clipper:
         output_path = self.output_dir / f"{safe_name}.mp4"
 
         if transcript:
-            # Jump Cut Logic
-            # No padding added to start/end passed effectively? 
-            # Or should we respect add_padding for the overall clip boundaries?
-            # Let's apply add_padding to the outer bounds.
+            # outer bounds
             start = max(0, start_seconds - add_padding)
-            end = end_seconds + add_padding # Duration calc not needed here directly
+            end = end_seconds + add_padding
             
-            # Calculate segments
+            # Calculate segments for jump cuts
             segments = self.process_transcript_for_cuts(transcript, start, end)
             
             if segments:
-                 # Check facial recognition on the WHOLE range to find best X
-                 # (Optimization: could check just the kept segments, but simple is ok)
                  target_x = self._get_crop_center(video_path, start, end)
                  
                  try:
-                     self._render_jump_cuts(video_path, segments, output_path, vertical, target_x)
-                     return str(output_path)
+                     # For jump cuts, we'll render to a temporary file first if captioning is requested
+                     # Actually, let's just render the jump cut and then caption it.
+                     temp_jumpcut = self.output_dir / f"temp_jc_{safe_name}.mp4"
+                     self._render_jump_cuts(video_path, segments, temp_jumpcut, vertical, target_x)
+                     
+                     if add_captions:
+                        final_output = self.captioner.apply_captions(
+                            str(temp_jumpcut),
+                            transcript['segments'],
+                            start,
+                            end,
+                            str(output_path)
+                        )
+                        if temp_jumpcut.exists(): os.remove(temp_jumpcut)
+                        return final_output
+                     else:
+                        if temp_jumpcut.exists():
+                            temp_jumpcut.rename(output_path)
+                        return str(output_path)
                  except Exception as e:
                      print(f"Jump cut rendering failed: {e}. Falling back to standard clip.")
                      # Fall through to standard logic
@@ -371,8 +377,8 @@ class Clipper:
         cmd = [
             'ffmpeg',
             '-y',  # Overwrite output
-            '-ss', str(start),  # Start time (before -i for fast seek)
             '-i', str(video_path),
+            '-ss', str(start),  # Move after -i for slower but safer seeking on some formats (AV1)
             '-t', str(duration),  # Duration
         ]
 
@@ -409,9 +415,8 @@ class Clipper:
                 crop_x_expr = f"{target_x} - ow/2"
 
             # Crop to 9:16 vertical format
-            cmd.extend([
-                '-vf', f'crop=w=ih*(9/16):h=ih:x={crop_x_expr},scale=1080:1920',
-            ])
+            vf_filters = [f'crop=w=ih*(9/16):h=ih:x={crop_x_expr}', 'scale=1080:1920']
+            cmd.extend(['-vf', ','.join(vf_filters)])
 
         # Output settings
         cmd.extend([
@@ -420,15 +425,36 @@ class Clipper:
             '-crf', '23',
             '-c:a', 'aac',
             '-b:a', '128k',
-            '-movflags', '+faststart',  # Web optimization
-            str(output_path),
+            '-movflags', '+faststart',
         ])
-
-        print(f"Extracting clip: {output_name}")
+            
+        print(f"Extracting base clip: {output_name}")
+        
+        # If captioning is requested, extract to a temp file first
+        base_output_path = output_path
+        if add_captions and transcript:
+            base_output_path = self.output_dir / f"temp_base_{safe_name}.mp4"
+        
+        # Build command with base output
+        cmd.append(str(base_output_path))
+        
         result = subprocess.run(cmd, capture_output=True, text=True)
 
         if result.returncode != 0:
             raise RuntimeError(f"FFmpeg error: {result.stderr}")
+
+        if add_captions and transcript:
+            print(f"Applying captions to {output_name}...")
+            final_output = self.captioner.apply_captions(
+                str(base_output_path),
+                transcript['segments'],
+                start,
+                start + duration,
+                str(output_path)
+            )
+            if base_output_path.exists():
+                os.remove(base_output_path)
+            return final_output
 
         return str(output_path)
 
@@ -439,6 +465,7 @@ class Clipper:
         video_name: str = "video",
         vertical: bool = True,
         transcript: Optional[Dict] = None,
+        add_captions: bool = True,
     ) -> list[dict]:
         """
         Extract all clips from alpha finder analysis.
@@ -470,6 +497,7 @@ class Clipper:
                     output_name=output_name,
                     vertical=vertical,
                     transcript=transcript,
+                    add_captions=add_captions,
                 )
 
                 results.append({

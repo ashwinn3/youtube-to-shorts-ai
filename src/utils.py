@@ -10,7 +10,7 @@ from typing import Optional
 def sanitize_filename(name: str) -> str:
     """Convert a string to a safe filename."""
     # Remove or replace unsafe characters
-    name = re.sub(r'[<>:"/\\|?*]', '', name)
+    name = re.sub(r"[<>:\"/\\|?*']", '', name)
     name = re.sub(r'\s+', '_', name)
     name = name.strip('._')
     return name[:100]  # Limit length
