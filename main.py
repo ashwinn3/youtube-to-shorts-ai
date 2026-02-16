@@ -74,6 +74,7 @@ def process_video(
     vertical: bool = True,
     max_clips: int = 5,
     add_captions: bool = True,
+    clip_workers: int | None = None,
 ) -> dict:
     """
     Process a video through the full pipeline.
@@ -86,6 +87,7 @@ def process_video(
         llm_model: OpenAI model for analysis
         vertical: Crop clips to vertical format
         max_clips: Maximum clips to extract
+        clip_workers: Optional worker count for parallel clip extraction
 
     Returns:
         dict with all processing results
@@ -135,6 +137,7 @@ def process_video(
         vertical=vertical,
         transcript=transcript,
         add_captions=add_captions,
+        max_workers=clip_workers,
     )
 
     # Step 6: Generate Summary
@@ -233,6 +236,12 @@ Examples:
         action="store_true",
         help="Don't add TikTok-style captions to clips",
     )
+    parser.add_argument(
+        "--clip-workers",
+        type=int,
+        default=None,
+        help="Clip extraction workers (default: auto)",
+    )
 
     args = parser.parse_args()
 
@@ -259,6 +268,7 @@ Examples:
                     vertical=not args.no_vertical,
                     max_clips=args.max_clips,
                     add_captions=not args.no_caption,
+                    clip_workers=args.clip_workers,
                 )
             except Exception as e:
                 print(f"Error processing {url}: {e}")
@@ -274,6 +284,7 @@ Examples:
             vertical=not args.no_vertical,
             max_clips=args.max_clips,
             add_captions=not args.no_caption,
+            clip_workers=args.clip_workers,
         )
 
     else:

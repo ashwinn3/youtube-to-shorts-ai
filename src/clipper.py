@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional, List, Dict
 
@@ -33,9 +34,23 @@ except ImportError:
 from .utils import ensure_dir, sanitize_filename
 from .captioner import Captioner
 
+
+def _env_float(name: str, default: float) -> float:
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default
+    try:
+        value = float(raw_value)
+        if value <= 0:
+            return default
+        return value
+    except ValueError:
+        return default
+
+
 # Filler words to remove by default
 DEFAULT_FILLER_WORDS = ["um", "uh", "ah", "hmm", "like"]
-FACE_SAMPLE_FPS = 6.0
+FACE_SAMPLE_FPS = _env_float("BOK_FACE_SAMPLE_FPS", 4.0)
 TRACK_MATCH_DISTANCE_RATIO = 0.12
 TRACK_STALE_FRAME_TOLERANCE = 6
 MOUTH_REGION_START_RATIO = 0.55
@@ -44,9 +59,33 @@ MOUTH_REGION_START_RATIO = 0.55
 class Clipper:
     """Extracts and formats video clips using FFmpeg with smart cropping."""
 
-    def __init__(self, output_dir: str = "./output"):
+    def __init__(
+        self,
+        output_dir: str = "./output",
+        ffmpeg_threads: Optional[int] = None,
+        video_preset: Optional[str] = None,
+        smart_crop_mode: Optional[str] = None,
+    ):
+        if ffmpeg_threads is None:
+            raw_threads = os.getenv("BOK_FFMPEG_THREADS", "0")
+            try:
+                ffmpeg_threads = int(raw_threads)
+            except ValueError:
+                ffmpeg_threads = 0
+
+        self.ffmpeg_threads = max(0, ffmpeg_threads)
+        self.video_preset = (video_preset or os.getenv("BOK_VIDEO_PRESET", "veryfast")).strip() or "veryfast"
+
+        crop_mode = (smart_crop_mode or os.getenv("BOK_SMART_CROP_MODE", "hybrid")).strip().lower()
+        if crop_mode not in {"segment", "clip", "hybrid"}:
+            crop_mode = "hybrid"
+        self.smart_crop_mode = crop_mode
+
         self.output_dir = ensure_dir(output_dir)
-        self.captioner = Captioner()
+        self.captioner = Captioner(
+            ffmpeg_threads=self.ffmpeg_threads,
+            video_preset=self.video_preset,
+        )
         self._face_detector = None
         self._task_detector_disabled = False
         self._haar_face_detector = None
@@ -274,15 +313,16 @@ class Clipper:
         current_frame = start_frame
         try:
             cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame)
+            exhausted = False
 
-            while current_frame < end_frame:
+            while current_frame < end_frame and not exhausted:
                 ret, frame = cap.read()
                 if not ret:
                     break
 
                 gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 if detector is not None:
+                    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
                     detection_result = detector.detect(mp_image)
                     candidates = _extract_candidates_task(detection_result, gray_frame)
@@ -294,6 +334,7 @@ class Clipper:
                         minSize=(40, 40),
                     )
                     candidates = _extract_candidates_haar(faces, gray_frame)
+
                 used_track_ids = set()
                 for candidate in candidates:
                     track_id = _assign_track(candidate, frame_index, used_track_ids)
@@ -316,9 +357,17 @@ class Clipper:
                     track["last_seen_frame"] = frame_index
                     track["hits"] += 1
 
-                current_frame += frame_interval
-                cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame)
                 frame_index += 1
+
+                frames_to_skip = frame_interval - 1
+                while frames_to_skip > 0 and current_frame + 1 < end_frame:
+                    if not cap.grab():
+                        exhausted = True
+                        break
+                    current_frame += 1
+                    frames_to_skip -= 1
+
+                current_frame += 1
 
         except Exception as e:
             print(f"MediaPipe error: {e}")
@@ -326,7 +375,7 @@ class Clipper:
             cap.release()
 
         if not tracks:
-            return (-1, -1, -1)
+            return (-1, width, height)
 
         track_summaries = [_score_track(track) for track in tracks.values() if track["hits"] > 0]
         if not track_summaries:
@@ -462,16 +511,22 @@ class Clipper:
             
         joined = ffmpeg.concat(*[s for pair in zip(vid_streams, aud_streams) for s in pair], v=1, a=1)
         
+        output_kwargs = {
+            "vcodec": "libx264",
+            "preset": self.video_preset,
+            "crf": 23,
+            "acodec": "aac",
+            "audio_bitrate": "128k",
+            "movflags": "+faststart",
+        }
+        if self.ffmpeg_threads > 0:
+            output_kwargs["threads"] = self.ffmpeg_threads
+
         output = ffmpeg.output(
-            joined.node[0], 
-            joined.node[1], 
-            str(output_path), 
-            vcodec='libx264', 
-            preset='fast', 
-            crf=23, 
-            acodec='aac', 
-            audio_bitrate='128k', 
-            movflags='+faststart'
+            joined.node[0],
+            joined.node[1],
+            str(output_path),
+            **output_kwargs,
         )
         
         print(f"Rendering jump cuts to {output_path.name}...")
@@ -504,30 +559,40 @@ class Clipper:
         if transcript:
             segments = self.process_transcript_for_cuts(transcript, start, end)
             if segments:
-                segment_centers = []
+                segment_centers = [-1] * len(segments)
                 input_width = -1
                 input_height = -1
-                
-                # TEMPORAL CONSISTENCY STATE
-                last_valid_center = -1
-                
-                for s, e in segments:
-                    center, w, h = self._get_crop_center(video_path, s, e, hint_center=last_valid_center)
-                    
-                    if input_width == -1: 
-                        input_width, input_height = w, h
-                        
-                    if center != -1:
-                        last_valid_center = center
-                        segment_centers.append(center)
+
+                if vertical:
+                    use_clip_level_crop = self.smart_crop_mode == "clip" or (
+                        self.smart_crop_mode == "hybrid" and len(segments) > 3
+                    )
+
+                    if use_clip_level_crop:
+                        center, input_width, input_height = self._get_crop_center(
+                            video_path,
+                            start,
+                            end,
+                        )
+                        segment_centers = [center] * len(segments)
                     else:
-                        # Detection failed or no face
-                        if last_valid_center != -1:
-                            # Use last known good position (Temporal Consistency)
-                            segment_centers.append(last_valid_center)
-                        else:
-                            # No history yet, use -1 (will be center crop)
-                            segment_centers.append(-1)
+                        # Segment-level crop tracking keeps better framing but is slower.
+                        last_valid_center = -1
+                        for idx, (segment_start, segment_end) in enumerate(segments):
+                            center, w, h = self._get_crop_center(
+                                video_path,
+                                segment_start,
+                                segment_end,
+                                hint_center=last_valid_center,
+                            )
+                            if input_width == -1:
+                                input_width, input_height = w, h
+
+                            if center != -1:
+                                last_valid_center = center
+                                segment_centers[idx] = center
+                            elif last_valid_center != -1:
+                                segment_centers[idx] = last_valid_center
 
                 try:
                     temp_jumpcut = self.output_dir / f"temp_jc_{safe_name}.mp4"
@@ -572,9 +637,11 @@ class Clipper:
                 cmd.extend(['-vf', ','.join(vf_filters)])
 
         cmd.extend([
-            '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
+            '-c:v', 'libx264', '-preset', self.video_preset, '-crf', '23',
             '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart'
         ])
+        if self.ffmpeg_threads > 0:
+            cmd.extend(['-threads', str(self.ffmpeg_threads)])
         
         base_output_path = output_path
         if add_captions and transcript:
@@ -604,6 +671,7 @@ class Clipper:
         vertical: bool = True,
         transcript: Optional[Dict] = None,
         add_captions: bool = True,
+        max_workers: Optional[int] = None,
     ) -> list[dict]:
         """Extract all clips from alpha finder analysis."""
         clips = clips_data if isinstance(clips_data, list) else clips_data.get('clips', [])
@@ -611,24 +679,78 @@ class Clipper:
         ensure_dir(video_output_dir)
         self.output_dir = video_output_dir
 
+        if not clips:
+            return []
+
+        if max_workers is None:
+            raw_workers = os.getenv("BOK_CLIP_WORKERS")
+            if raw_workers:
+                try:
+                    max_workers = int(raw_workers)
+                except ValueError:
+                    max_workers = None
+
+        if max_workers is None:
+            cpu_count = os.cpu_count() or 4
+            auto_workers = max(1, min(3, cpu_count // 2))
+            worker_count = min(len(clips), auto_workers)
+        else:
+            worker_count = max(1, min(len(clips), max_workers))
+
+        worker_ffmpeg_threads = self.ffmpeg_threads
+        if worker_count > 1 and worker_ffmpeg_threads == 0:
+            cpu_count = os.cpu_count() or worker_count
+            worker_ffmpeg_threads = max(1, cpu_count // worker_count)
+
+        def _extract_one(index: int, clip_data: dict) -> dict:
+            worker = Clipper(
+                output_dir=str(video_output_dir),
+                ffmpeg_threads=worker_ffmpeg_threads,
+                video_preset=self.video_preset,
+                smart_crop_mode=self.smart_crop_mode,
+            )
+            output_name = f"clip_{index:03d}_{clip_data.get('tags', ['clip'])[0]}"
+            output_path = worker.extract_clip(
+                video_path=video_path,
+                start_seconds=clip_data['start_seconds'],
+                end_seconds=clip_data['end_seconds'],
+                output_name=output_name,
+                vertical=vertical,
+                transcript=transcript,
+                add_captions=add_captions,
+            )
+            return {**clip_data, 'output_path': output_path, 'clip_number': index}
+
         results = []
-        for i, clip in enumerate(clips, 1):
-            try:
-                output_name = f"clip_{i:03d}_{clip.get('tags', ['clip'])[0]}"
-                output_path = self.extract_clip(
-                    video_path=video_path,
-                    start_seconds=clip['start_seconds'],
-                    end_seconds=clip['end_seconds'],
-                    output_name=output_name,
-                    vertical=vertical,
-                    transcript=transcript,
-                    add_captions=add_captions,
-                )
-                results.append({**clip, 'output_path': output_path, 'clip_number': i})
-                print(f"  ✓ Clip {i}: {output_path}")
-            except Exception as e:
-                print(f"  ✗ Clip {i} failed: {e}")
-                results.append({**clip, 'error': str(e), 'clip_number': i})
+        if worker_count == 1:
+            for i, clip in enumerate(clips, 1):
+                try:
+                    result = _extract_one(i, clip)
+                    results.append(result)
+                    print(f"  ✓ Clip {i}: {result['output_path']}")
+                except Exception as e:
+                    print(f"  ✗ Clip {i} failed: {e}")
+                    results.append({**clip, 'error': str(e), 'clip_number': i})
+            return results
+
+        print(f"  Running clip extraction with {worker_count} workers...")
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            future_map = {
+                executor.submit(_extract_one, i, clip): (i, clip)
+                for i, clip in enumerate(clips, 1)
+            }
+
+            for future in as_completed(future_map):
+                i, clip = future_map[future]
+                try:
+                    result = future.result()
+                    results.append(result)
+                    print(f"  ✓ Clip {i}: {result['output_path']}")
+                except Exception as e:
+                    print(f"  ✗ Clip {i} failed: {e}")
+                    results.append({**clip, 'error': str(e), 'clip_number': i})
+
+        results.sort(key=lambda item: item['clip_number'])
 
         return results
 
