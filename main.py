@@ -213,8 +213,8 @@ Examples:
     parser.add_argument(
         "--llm-model",
         "-l",
-        default="o4-mini",
-        help="OpenAI model for analysis (default: gpt-4o-mini)",
+        default="gpt-5.2",
+        help="OpenAI model for analysis (default: gpt-5.2)",
     )
     parser.add_argument(
         "--max-clips",

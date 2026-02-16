@@ -16,7 +16,7 @@ def test_crop():
     
     clipper = Clipper()
     # Test on a 5 second chunk from 1 minute in
-    center = clipper._get_crop_center(video_path, 60, 65)
+    center, _, _ = clipper._get_crop_center(video_path, 60, 65)
     print(f"Detected center X: {center}")
     
     if center > 0:

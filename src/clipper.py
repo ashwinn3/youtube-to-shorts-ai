@@ -4,151 +4,366 @@ import os
 import subprocess
 from pathlib import Path
 from typing import Optional, List, Dict
-import logging
 
+# Third-party imports
 try:
     import ffmpeg
 except ImportError:
     ffmpeg = None
 
-from .utils import ensure_dir, sanitize_filename, format_timestamp
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    cv2 = None
+    np = None
+
+try:
+    import mediapipe as mp
+except ImportError:
+    mp = None
+
+try:
+    from mediapipe.tasks import python
+    from mediapipe.tasks.python import vision
+except ImportError:
+    python = None
+    vision = None
+
+from .utils import ensure_dir, sanitize_filename
 from .captioner import Captioner
 
 # Filler words to remove by default
 DEFAULT_FILLER_WORDS = ["um", "uh", "ah", "hmm", "like"]
-
+FACE_SAMPLE_FPS = 6.0
+TRACK_MATCH_DISTANCE_RATIO = 0.12
+TRACK_STALE_FRAME_TOLERANCE = 6
+MOUTH_REGION_START_RATIO = 0.55
 
 
 class Clipper:
-    """Extracts and formats video clips using FFmpeg."""
+    """Extracts and formats video clips using FFmpeg with smart cropping."""
 
     def __init__(self, output_dir: str = "./output"):
         self.output_dir = ensure_dir(output_dir)
         self.captioner = Captioner()
+        self._face_detector = None
+        self._task_detector_disabled = False
+        self._haar_face_detector = None
+        self._face_model_missing_warned = False
+        self._face_detector_init_warned = False
 
-    def _get_crop_center(self, video_path: Path, start: float, end: float) -> int:
-        """
-        Determine the best X-coordinate for cropping by detecting faces.
-        Returns the X-coordinate of the center of the crop.
-        """
+    def _resolve_face_model_path(self) -> Optional[Path]:
+        """Find the face detector model regardless of current working directory."""
+        candidates = [
+            Path("face_detection_short_range.tflite"),
+            Path(__file__).resolve().parent.parent / "face_detection_short_range.tflite",
+        ]
+        for path in candidates:
+            if path.exists():
+                return path
+        return None
+
+    def _get_face_detector(self):
+        """Lazy-load and cache MediaPipe detector."""
+        if self._task_detector_disabled:
+            return None
+        if python is None or vision is None:
+            return None
+        if self._face_detector is not None:
+            return self._face_detector
+
+        model_path = self._resolve_face_model_path()
+        if model_path is None:
+            if not self._face_model_missing_warned:
+                print("Warning: MediaPipe face model not found. Falling back to OpenCV detector.")
+                self._face_model_missing_warned = True
+            self._task_detector_disabled = True
+            return None
+
         try:
-            import cv2
-            import mediapipe as mp
-            import numpy as np
-        except ImportError:
-            print("Warning: mediapipe/opencv/numpy not installed. Falling back to center crop.")
-            return -1
+            base_options = python.BaseOptions(
+                model_asset_path=str(model_path),
+                delegate=python.BaseOptions.Delegate.CPU,
+            )
+        except Exception:
+            base_options = python.BaseOptions(model_asset_path=str(model_path))
+
+        options = vision.FaceDetectorOptions(base_options=base_options)
+        try:
+            self._face_detector = vision.FaceDetector.create_from_options(options)
+        except Exception as e:
+            if not self._face_detector_init_warned:
+                print(f"Warning: failed to initialize MediaPipe face detector ({e}). Falling back to OpenCV detector.")
+                self._face_detector_init_warned = True
+            self._task_detector_disabled = True
+            return None
+        return self._face_detector
+
+    def _get_haar_face_detector(self):
+        """Fallback detector using OpenCV Haar cascade."""
+        if cv2 is None:
+            return None
+        if self._haar_face_detector is not None:
+            return self._haar_face_detector
+
+        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        cascade = cv2.CascadeClassifier(cascade_path)
+        if cascade.empty():
+            return None
+
+        self._haar_face_detector = cascade
+        return self._haar_face_detector
+
+    def _calculate_mouth_motion(self, previous_roi, current_roi) -> float:
+        """Estimate speaking activity by measuring pixel change in mouth region."""
+        if previous_roi is None or current_roi is None:
+            return 0.0
+        if previous_roi.size == 0 or current_roi.size == 0:
+            return 0.0
+
+        if previous_roi.shape != current_roi.shape:
+            current_roi = cv2.resize(current_roi, (previous_roi.shape[1], previous_roi.shape[0]))
+
+        diff = cv2.absdiff(previous_roi, current_roi)
+        return float(np.mean(diff))
+
+    def _get_crop_center(
+        self,
+        video_path: Path,
+        start: float,
+        end: float,
+        hint_center: int = -1,
+    ) -> tuple:
+        """
+        Determine crop X-center by selecting a single face track per segment.
+        The selected track is scored by speaking activity (mouth motion), visibility,
+        and continuity with the previous segment center.
+
+        Returns a tuple of (center_x, input_width, input_height).
+        Returns (-1, -1, -1) if detection fails or dependencies missing.
+        """
+        if cv2 is None or np is None:
+            print("Warning: opencv/numpy not installed. Falling back to center crop.")
+            return (-1, -1, -1)
+
+        detector = self._get_face_detector() if mp is not None else None
+        haar_detector = None
+        if detector is None:
+            haar_detector = self._get_haar_face_detector()
+            if haar_detector is None:
+                return (-1, -1, -1)
 
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
-            return -1
+            return (-1, -1, -1)
 
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         fps = cap.get(cv2.CAP_PROP_FPS)
-        
-        # Validate video properties
+
         if width <= 0 or fps <= 0:
             cap.release()
-            return -1
+            return (-1, -1, -1)
 
-        # Calculate crop width (9:16 aspect ratio based on height)
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        crop_width = int(height * 9 / 16)
-        
-        # Sampling settings
-        sample_rate = 0.5  # Sample every 0.5 seconds
-        frame_interval = int(fps * sample_rate)
-        if frame_interval < 1: frame_interval = 1
-        
+        frame_interval = max(1, int(round(fps / FACE_SAMPLE_FPS)))
         start_frame = int(start * fps)
-        end_frame = int(end * fps)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        
-        # Ensure we don't go out of bounds
-        end_frame = min(end_frame, total_frames)
+        end_frame = min(int(end * fps), int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        if end_frame <= start_frame:
+            cap.release()
+            return (-1, width, height)
 
-        centers = []
-        
-        centers = []
-        
-        # Use OpenCV Haar Cascades
-        # Using 'alt2' which is generally more accurate than 'default' for front faces.
-        try:
-            cascade_path_alt2 = cv2.data.haarcascades + 'haarcascade_frontalface_alt2.xml'
-            cascade_path_default = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
-            cascade_path_profile = cv2.data.haarcascades + 'haarcascade_profileface.xml'
-            
-            face_cascade = cv2.CascadeClassifier(cascade_path_alt2)
-            profile_cascade = cv2.CascadeClassifier(cascade_path_profile)
-            
-            if face_cascade.empty():
-                print("Warning: Could not load alt2 haarcascade, trying default")
-                face_cascade = cv2.CascadeClassifier(cascade_path_default)
-            
-            if face_cascade.empty():
-                print("Error: Could not load any face haarcascade")
-                return width // 2
-                
-        except AttributeError:
-             print("Error: cv2.data not found")
-             return width // 2
+        tracks: Dict[int, Dict] = {}
+        next_track_id = 0
+        frame_index = 0
+        match_distance = max(80, int(width * TRACK_MATCH_DISTANCE_RATIO))
+
+        def _build_candidate(x0, y0, x1, y1, confidence, gray_frame):
+            if x1 <= x0 or y1 <= y0:
+                return None
+
+            mouth_start = y0 + int((y1 - y0) * MOUTH_REGION_START_RATIO)
+            mouth_start = min(mouth_start, y1 - 1)
+            mouth_roi = gray_frame[mouth_start:y1, x0:x1]
+            return {
+                "center_x": int((x0 + x1) / 2),
+                "area": int((x1 - x0) * (y1 - y0)),
+                "mouth_roi": mouth_roi.copy(),
+                "confidence": confidence,
+            }
+
+        def _extract_candidates_task(detection_result, gray_frame):
+            candidates = []
+            detections = []
+            if detection_result is not None and detection_result.detections:
+                detections = detection_result.detections
+            for detection in detections:
+                bbox = detection.bounding_box
+                x0 = max(0, int(bbox.origin_x))
+                y0 = max(0, int(bbox.origin_y))
+                x1 = min(width, x0 + int(bbox.width))
+                y1 = min(height, y0 + int(bbox.height))
+                confidence = 0.0
+                if detection.categories:
+                    confidence = float(detection.categories[0].score)
+
+                candidate = _build_candidate(x0, y0, x1, y1, confidence, gray_frame)
+                if candidate is not None:
+                    candidates.append(candidate)
+            candidates.sort(key=lambda item: item["area"], reverse=True)
+            return candidates
+
+        def _extract_candidates_haar(faces, gray_frame):
+            candidates = []
+            for x0, y0, face_width, face_height in faces:
+                x1 = min(width, x0 + face_width)
+                y1 = min(height, y0 + face_height)
+                candidate = _build_candidate(x0, y0, x1, y1, 0.0, gray_frame)
+                if candidate is not None:
+                    candidates.append(candidate)
+            candidates.sort(key=lambda item: item["area"], reverse=True)
+            return candidates
+
+        def _create_track(current_frame_index):
+            nonlocal next_track_id
+            track_id = next_track_id
+            next_track_id += 1
+            tracks[track_id] = {
+                "centers": [],
+                "areas": [],
+                "motions": [],
+                "confidences": [],
+                "last_center": -1,
+                "last_mouth_roi": None,
+                "last_seen_frame": current_frame_index,
+                "hits": 0,
+            }
+            return track_id
+
+        def _assign_track(candidate, current_frame_index, used_track_ids):
+            best_track_id = None
+            best_distance = float("inf")
+            for track_id, track in tracks.items():
+                if track_id in used_track_ids:
+                    continue
+                if current_frame_index - track["last_seen_frame"] > TRACK_STALE_FRAME_TOLERANCE:
+                    continue
+
+                distance = abs(candidate["center_x"] - track["last_center"])
+                if distance <= match_distance and distance < best_distance:
+                    best_distance = distance
+                    best_track_id = track_id
+
+            if best_track_id is None:
+                return _create_track(current_frame_index)
+            return best_track_id
+
+        def _score_track(track):
+            center = int(np.median(track["centers"]))
+            mean_motion = float(np.mean(track["motions"])) if track["motions"] else 0.0
+            mean_area = float(np.mean(track["areas"])) if track["areas"] else 0.0
+            mean_confidence = float(np.mean(track["confidences"])) if track["confidences"] else 0.0
+            return {
+                "center": center,
+                "motion": mean_motion,
+                "area": mean_area,
+                "confidence": mean_confidence,
+                "hits": track["hits"],
+            }
 
         current_frame = start_frame
-        cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame)
-        
-        while current_frame < end_frame:
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            # Convert to Gray for Haar
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            
-            # 1. Try frontal face (alt2)
-            # minNeighbors=5 (higher = less false positives)
-            # minSize=(min_h, min_h) to ignore small noise
-            min_dim = int(min(height, width) * 0.1)  # Face must be at least 10% of screen
-            
-            faces = face_cascade.detectMultiScale(
-                gray, 
-                scaleFactor=1.1, 
-                minNeighbors=5, 
-                minSize=(min_dim, min_dim)
-            )
-
-            # 2. If no frontal face, try profile (side view)
-            if len(faces) == 0:
-                 faces = profile_cascade.detectMultiScale(
-                    gray, 
-                    scaleFactor=1.1, 
-                    minNeighbors=5, 
-                    minSize=(min_dim, min_dim)
-                )
-
-            if len(faces) > 0:
-                # Find largest face
-                max_area = 0
-                best_center = width // 2
-                
-                for (x, y, w, h) in faces:
-                    area = w * h
-                    if area > max_area:
-                        max_area = area
-                        best_center = x + w // 2
-                
-                centers.append(best_center)
-
-            # Skip frames
-            current_frame += frame_interval
+        try:
             cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame)
 
-        cap.release()
+            while current_frame < end_frame:
+                ret, frame = cap.read()
+                if not ret:
+                    break
 
-        if not centers:
-            return width // 2
+                gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                if detector is not None:
+                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+                    detection_result = detector.detect(mp_image)
+                    candidates = _extract_candidates_task(detection_result, gray_frame)
+                else:
+                    faces = haar_detector.detectMultiScale(
+                        gray_frame,
+                        scaleFactor=1.1,
+                        minNeighbors=4,
+                        minSize=(40, 40),
+                    )
+                    candidates = _extract_candidates_haar(faces, gray_frame)
+                used_track_ids = set()
+                for candidate in candidates:
+                    track_id = _assign_track(candidate, frame_index, used_track_ids)
+                    used_track_ids.add(track_id)
 
-        # Return median center to avoid outliers/jitters
-        return int(np.median(centers))
+                    track = tracks[track_id]
+                    previous_roi = None
+                    if track["last_seen_frame"] == frame_index - 1:
+                        previous_roi = track["last_mouth_roi"]
+
+                    motion = self._calculate_mouth_motion(previous_roi, candidate["mouth_roi"])
+                    if previous_roi is not None:
+                        track["motions"].append(motion)
+
+                    track["centers"].append(candidate["center_x"])
+                    track["areas"].append(candidate["area"])
+                    track["confidences"].append(candidate["confidence"])
+                    track["last_center"] = candidate["center_x"]
+                    track["last_mouth_roi"] = candidate["mouth_roi"]
+                    track["last_seen_frame"] = frame_index
+                    track["hits"] += 1
+
+                current_frame += frame_interval
+                cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame)
+                frame_index += 1
+
+        except Exception as e:
+            print(f"MediaPipe error: {e}")
+        finally:
+            cap.release()
+
+        if not tracks:
+            return (-1, -1, -1)
+
+        track_summaries = [_score_track(track) for track in tracks.values() if track["hits"] > 0]
+        if not track_summaries:
+            return (-1, width, height)
+
+        max_motion = max(summary["motion"] for summary in track_summaries)
+        max_area = max(summary["area"] for summary in track_summaries)
+        max_confidence = max(summary["confidence"] for summary in track_summaries)
+        max_hits = max(summary["hits"] for summary in track_summaries)
+
+        best_summary = None
+        best_score = float("-inf")
+        for summary in track_summaries:
+            motion_score = summary["motion"] / max_motion if max_motion > 0 else 0.0
+            visibility_score = summary["hits"] / max_hits if max_hits > 0 else 0.0
+            size_score = summary["area"] / max_area if max_area > 0 else 0.0
+            confidence_score = summary["confidence"] / max_confidence if max_confidence > 0 else 0.0
+
+            score = (
+                (0.55 * motion_score)
+                + (0.2 * visibility_score)
+                + (0.15 * size_score)
+                + (0.1 * confidence_score)
+            )
+
+            if hint_center >= 0:
+                continuity = max(0.0, 1.0 - abs(summary["center"] - hint_center) / (width * 0.5))
+                score += 0.15 * continuity
+
+            if score > best_score:
+                best_score = score
+                best_summary = summary
+
+        if best_summary is None:
+            return (-1, width, height)
+
+        return (best_summary["center"], width, height)
 
     def process_transcript_for_cuts(
         self,
@@ -156,83 +371,52 @@ class Clipper:
         start_time: float,
         end_time: float,
         filler_words: List[str] = None,
-        max_silence: float = 0.3,
-        padding: float = 0.1
+        max_silence: float = 0.5,
+        padding: float = 0.2
     ) -> List[tuple[float, float]]:
-        """
-        Identify time segments to keep, removing fillers and shortening silence.
-        
-        Args:
-            transcript: Full transcript object
-            start_time: Clip start time
-            end_time: Clip end time
-            filler_words: List of words to remove
-            max_silence: Max allowed silence between words before cutting (seconds)
-            padding: Padding to add around kept words (seconds)
-            
-        Returns:
-            List of (start, end) tuples to keep.
-        """
+        """Identify time segments to keep."""
         if filler_words is None:
             filler_words = DEFAULT_FILLER_WORDS
             
-        # 1. Flatten and filter words
         segments = transcript.get('segments', [])
         words = []
         for seg in segments:
             for w in seg.get('words', []):
-                # Check if word is in the clip range
                 if w['end'] < start_time or w['start'] > end_time:
                     continue
-                    
-                # Check if it's a filler
                 text = w.get('word', w.get('text', '')).strip().lower()
-                # Remove punctuation for check
                 clean_text = ''.join(c for c in text if c.isalnum())
-                
                 if clean_text in filler_words:
                     continue
-                    
                 words.append(w)
         
         if not words:
-            # Fallback: keep whole range if no words found
             return [(start_time, end_time)]
 
-        # 2. Group words into segments
         keep_segments = []
-        
-        # Start with the first word
-        # Handle start boundary
         current_start = max(start_time, words[0]['start'] - padding)
         current_end = words[0]['end'] + padding
         
         for w in words[1:]:
             w_start = w['start'] - padding
             w_end = w['end'] + padding
-            
-            # Distance between end of previous and start of current
             gap = w_start - current_end
             
             if gap <= max_silence:
-                # Merge: close enough (or overlapping due to padding)
                 current_end = max(current_end, w_end)
             else:
-                # Gap is large, finalize current segment
                 keep_segments.append((current_start, current_end))
                 current_start = w_start
                 current_end = w_end
 
-        # Append last
         keep_segments.append((current_start, current_end))
         
-        # 3. Clamp and Validate
         final_segments = []
         for s, e in keep_segments:
-            s = max(start_time, s)
-            e = min(end_time, e)
-            if e > s:
-                final_segments.append((s, e))
+            s_clamp = max(start_time, s)
+            e_clamp = min(end_time, e)
+            if e_clamp > s_clamp:
+                final_segments.append((s_clamp, e_clamp))
                 
         return final_segments
 
@@ -241,54 +425,46 @@ class Clipper:
         video_path: Path,
         segments: List[tuple[float, float]],
         output_path: Path,
-        vertical: bool = True,
-        target_x: int = -1,
+        vertical: bool,
+        segment_centers: List[int],
+        input_width: int,
+        input_height: int,
     ):
-        """Render the video using ffmpeg-python to concat segments."""
+        """Render the video using ffmpeg-python."""
         if not ffmpeg:
-            raise ImportError("ffmpeg-python is required for jump cuts")
+            raise ImportError("ffmpeg-python is required")
 
-        # Create input stream
         input_stream = ffmpeg.input(str(video_path))
-        
-        # Create Split streams (Audio + Video)
-        # We need N copies of video and N copies of audio?
-        # Standard way is to reuse input_stream strictly for trimming?
-        # ffmpeg-python allows reusing the input object.
-        
         vid_streams = []
         aud_streams = []
         
-        for s, e in segments:
-            duration = e - s
-            # Trim Video
+        if vertical:
+            crop_width = int(input_height * 9 / 16)
+        
+        for (s, e), target_x in zip(segments, segment_centers):
             v = input_stream.video.trim(start=s, end=e).setpts('PTS-STARTPTS')
-            vid_streams.append(v)
             
-            # Trim Audio
+            if vertical:
+                if target_x == -1:
+                    # Default center crop
+                    crop_x = (input_width - crop_width) // 2
+                else:
+                    # Smart crop
+                    raw_x = target_x - crop_width // 2
+                    crop_x = max(0, min(raw_x, input_width - crop_width))
+                    
+                v = v.filter('crop', w=crop_width, h=input_height, x=crop_x)
+                v = v.filter('scale', 1080, 1920)
+                
+            vid_streams.append(v)
             a = input_stream.audio.filter_('atrim', start=s, end=e).filter_('asetpts', 'PTS-STARTPTS')
             aud_streams.append(a)
             
-        # Concat
-        # v=1, a=1 means 1 video stream output, 1 audio stream output
         joined = ffmpeg.concat(*[s for pair in zip(vid_streams, aud_streams) for s in pair], v=1, a=1)
-        out_v = joined.node[0]
-        out_a = joined.node[1]
         
-        # Apply Vertical Crop if needed
-        if vertical:
-            if target_x == -1:
-                crop_x_expr = "(iw-ow)/2"
-            else:
-                crop_x_expr = f"{target_x} - ow/2"
-                
-            out_v = out_v.filter('crop', w='ih*(9/16)', h='ih', x=crop_x_expr)
-            out_v = out_v.filter('scale', 1080, 1920)
-
-        # Output
         output = ffmpeg.output(
-            out_v, 
-            out_a, 
+            joined.node[0], 
+            joined.node[1], 
             str(output_path), 
             vcodec='libx264', 
             preset='fast', 
@@ -301,7 +477,6 @@ class Clipper:
         print(f"Rendering jump cuts to {output_path.name}...")
         output.run(overwrite_output=True, quiet=True)
 
-
     def extract_clip(
         self,
         video_path: str,
@@ -313,147 +488,110 @@ class Clipper:
         transcript: Optional[Dict] = None,
         add_captions: bool = True,
     ) -> str:
-        """
-        Extract a clip from a video.
-
-        Args:
-            video_path: Path to source video
-            start_seconds: Start time in seconds
-            end_seconds: End time in seconds
-            output_name: Name for output file (without extension)
-            vertical: If True, crop to 9:16 vertical format
-            add_padding: Seconds to add before/after clip
-
-        Returns:
-            Path to output clip
-        """
+        """Extract a clip from a video w/ smart crop & jump cuts."""
         video_path = Path(video_path)
         if not video_path.exists():
             raise FileNotFoundError(f"Video not found: {video_path}")
 
-        # Apply padding
         start = max(0, start_seconds - add_padding)
         duration = (end_seconds - start_seconds) + (add_padding * 2)
-
+        end = end_seconds + add_padding
+        
         safe_name = sanitize_filename(output_name)
         output_path = self.output_dir / f"{safe_name}.mp4"
 
+        # OPTION A: Jump Cuts (Transcript based)
         if transcript:
-            # outer bounds
-            start = max(0, start_seconds - add_padding)
-            end = end_seconds + add_padding
-            
-            # Calculate segments for jump cuts
             segments = self.process_transcript_for_cuts(transcript, start, end)
-            
             if segments:
-                 target_x = self._get_crop_center(video_path, start, end)
-                 
-                 try:
-                     # For jump cuts, we'll render to a temporary file first if captioning is requested
-                     # Actually, let's just render the jump cut and then caption it.
-                     temp_jumpcut = self.output_dir / f"temp_jc_{safe_name}.mp4"
-                     self._render_jump_cuts(video_path, segments, temp_jumpcut, vertical, target_x)
-                     
-                     if add_captions:
+                segment_centers = []
+                input_width = -1
+                input_height = -1
+                
+                # TEMPORAL CONSISTENCY STATE
+                last_valid_center = -1
+                
+                for s, e in segments:
+                    center, w, h = self._get_crop_center(video_path, s, e, hint_center=last_valid_center)
+                    
+                    if input_width == -1: 
+                        input_width, input_height = w, h
+                        
+                    if center != -1:
+                        last_valid_center = center
+                        segment_centers.append(center)
+                    else:
+                        # Detection failed or no face
+                        if last_valid_center != -1:
+                            # Use last known good position (Temporal Consistency)
+                            segment_centers.append(last_valid_center)
+                        else:
+                            # No history yet, use -1 (will be center crop)
+                            segment_centers.append(-1)
+
+                try:
+                    temp_jumpcut = self.output_dir / f"temp_jc_{safe_name}.mp4"
+                    self._render_jump_cuts(
+                        video_path, segments, temp_jumpcut, 
+                        vertical, segment_centers, input_width, input_height
+                    )
+                    
+                    if add_captions:
                         final_output = self.captioner.apply_captions(
-                            str(temp_jumpcut),
-                            transcript['segments'],
-                            start,
-                            end,
-                            str(output_path)
+                            str(temp_jumpcut), transcript['segments'], 
+                            start, end, str(output_path), 
+                            jump_cut_segments=segments
                         )
                         if temp_jumpcut.exists(): os.remove(temp_jumpcut)
                         return final_output
-                     else:
-                        if temp_jumpcut.exists():
-                            temp_jumpcut.rename(output_path)
+                    else:
+                        if temp_jumpcut.exists(): temp_jumpcut.rename(output_path)
                         return str(output_path)
-                 except Exception as e:
-                     print(f"Jump cut rendering failed: {e}. Falling back to standard clip.")
-                     # Fall through to standard logic
+                except Exception as e:
+                    print(f"Jump cut failed: {e}. Falling back to standard clip.")
 
-        # Build FFmpeg command
+        # OPTION B: Standard Clip (No jump cuts or fallback)
         cmd = [
-            'ffmpeg',
-            '-y',  # Overwrite output
-            '-i', str(video_path),
-            '-ss', str(start),  # Move after -i for slower but safer seeking on some formats (AV1)
-            '-t', str(duration),  # Duration
+            'ffmpeg', '-y', '-i', str(video_path),
+            '-ss', str(start), '-t', str(duration),
         ]
 
         if vertical:
-            # Smart Crop Logic
-            # 1. Determine crop X position
-            target_x = self._get_crop_center(video_path, start, start + duration)
-            
-            # If failed (-1), default to center
-            if target_x == -1:
-                # We can't know width here easily without probing. 
-                # But we can use FFmpeg exp logic: (iw-ow)/2
-                crop_x_expr = "(iw-ow)/2"
-            else:
-                # Calculate safe crop X
-                # We need input width (iw) to clamp, but we don't have it unless we probe.
-                # However, we parsed it in _get_crop_center.
-                # If we returned a valid int, likely valid.
-                # But to be safe in FFmpeg expression, we can use exact value.
-                # Crop width is ih*(9/16).
-                # x = target_x - (ow/2)
-                # We can pass raw integer but we must be careful.
-                # Let's simply output the expression: `x`
-                # But we need to ensure x is valid.
+            target_x, input_width, input_height = self._get_crop_center(video_path, start, start + duration)
+            if input_height > 0:
+                crop_width = int(input_height * 9 / 16)
                 
-                # Let's rely on ffmpeg clamping or use min/max in python if we knew width.
-                # Since we opened the video in _get_crop_center, we technically know width.
-                # But we didn't save it. 
-                # Let's simply output the center X and let ffmpeg do the `x - w/2` logic.
-                
-                # Actually, simpler: write the expression using the fixed integer target_x
-                # x = target_x - (h * 9/16) / 2
-                # We can write: crop=w=ih*(9/16):h=ih:x=<TARGET_X> - ow/2
-                crop_x_expr = f"{target_x} - ow/2"
+                if target_x == -1:
+                    crop_x_expr = "(iw-ow)/2"
+                    vf_filters = [f'crop=w=ih*(9/16):h=ih:x={crop_x_expr}', 'scale=1080:1920']
+                else:
+                    raw_x = target_x - crop_width // 2
+                    crop_x = max(0, min(raw_x, input_width - crop_width))
+                    vf_filters = [f'crop=w={crop_width}:h={input_height}:x={crop_x}', 'scale=1080:1920']
+                    
+                cmd.extend(['-vf', ','.join(vf_filters)])
 
-            # Crop to 9:16 vertical format
-            vf_filters = [f'crop=w=ih*(9/16):h=ih:x={crop_x_expr}', 'scale=1080:1920']
-            cmd.extend(['-vf', ','.join(vf_filters)])
-
-        # Output settings
         cmd.extend([
-            '-c:v', 'libx264',
-            '-preset', 'fast',
-            '-crf', '23',
-            '-c:a', 'aac',
-            '-b:a', '128k',
-            '-movflags', '+faststart',
+            '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
+            '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart'
         ])
-            
-        print(f"Extracting base clip: {output_name}")
         
-        # If captioning is requested, extract to a temp file first
         base_output_path = output_path
         if add_captions and transcript:
             base_output_path = self.output_dir / f"temp_base_{safe_name}.mp4"
-        
-        # Build command with base output
+            
         cmd.append(str(base_output_path))
         
-        result = subprocess.run(cmd, capture_output=True, text=True)
-
-        if result.returncode != 0:
-            raise RuntimeError(f"FFmpeg error: {result.stderr}")
-
+        print(f"Extracting base clip: {output_name}")
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        
         if add_captions and transcript:
             print(f"Applying captions to {output_name}...")
             final_output = self.captioner.apply_captions(
-                str(base_output_path),
-                transcript['segments'],
-                start,
-                start + duration,
-                str(output_path)
+                str(base_output_path), transcript['segments'],
+                start, start + duration, str(output_path)
             )
-            if base_output_path.exists():
-                os.remove(base_output_path)
+            if base_output_path.exists(): os.remove(base_output_path)
             return final_output
 
         return str(output_path)
@@ -467,21 +605,8 @@ class Clipper:
         transcript: Optional[Dict] = None,
         add_captions: bool = True,
     ) -> list[dict]:
-        """
-        Extract all clips from alpha finder analysis.
-
-        Args:
-            video_path: Path to source video
-            clips_data: Dict with 'clips' key or list of clip dicts
-            video_name: Base name for output files
-            vertical: If True, crop to 9:16 format
-
-        Returns:
-            List of dicts with clip info and output paths
-        """
+        """Extract all clips from alpha finder analysis."""
         clips = clips_data if isinstance(clips_data, list) else clips_data.get('clips', [])
-
-        # Create subdirectory for this video
         video_output_dir = self.output_dir / sanitize_filename(video_name)
         ensure_dir(video_output_dir)
         self.output_dir = video_output_dir
@@ -499,21 +624,11 @@ class Clipper:
                     transcript=transcript,
                     add_captions=add_captions,
                 )
-
-                results.append({
-                    **clip,
-                    'output_path': output_path,
-                    'clip_number': i,
-                })
+                results.append({**clip, 'output_path': output_path, 'clip_number': i})
                 print(f"  ✓ Clip {i}: {output_path}")
-
             except Exception as e:
                 print(f"  ✗ Clip {i} failed: {e}")
-                results.append({
-                    **clip,
-                    'error': str(e),
-                    'clip_number': i,
-                })
+                results.append({**clip, 'error': str(e), 'clip_number': i})
 
         return results
 
@@ -532,7 +647,6 @@ def extract_clips(
 if __name__ == "__main__":
     import sys
     if len(sys.argv) > 3:
-        # Usage: python clipper.py video.mp4 10.5 70.5
         video = sys.argv[1]
         start = float(sys.argv[2])
         end = float(sys.argv[3])

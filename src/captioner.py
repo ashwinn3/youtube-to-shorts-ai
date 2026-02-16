@@ -8,9 +8,39 @@ from moviepy import VideoFileClip, TextClip, CompositeVideoClip, ColorClip
 class Captioner:
     """Generates and overlays TikTok-style captions using MoviePy."""
 
-    def __init__(self, font_name: str = "Arial Bold", font_size: int = 80):
+    def __init__(self, font_name: str = "Arial Bold", font_size: int = 45):
         self.font_name = font_name
         self.font_size = font_size
+
+    def _remap_time_to_jumpcut_timeline(
+        self,
+        original_time: float,
+        jump_cut_segments: List[tuple],
+    ) -> float:
+        """
+        Remap a timestamp from the original video timeline to the jump-cut video timeline.
+        
+        Args:
+            original_time: Timestamp in the original video
+            jump_cut_segments: List of (start, end) tuples representing kept segments
+            
+        Returns:
+            Timestamp in the jump-cut video, or -1 if the time falls outside kept segments
+        """
+        accumulated_time = 0.0
+        for seg_start, seg_end in jump_cut_segments:
+            if original_time < seg_start:
+                # Time is before this segment (in a removed section)
+                return -1
+            elif original_time <= seg_end:
+                # Time is within this segment
+                return accumulated_time + (original_time - seg_start)
+            else:
+                # Time is after this segment, accumulate and continue
+                accumulated_time += (seg_end - seg_start)
+        
+        # Time is after all segments
+        return -1
 
     def apply_captions(
         self,
@@ -19,9 +49,19 @@ class Captioner:
         start_time: float,
         end_time: float,
         output_path: str,
+        jump_cut_segments: Optional[List[tuple]] = None,
     ) -> str:
         """
         Apply TikTok-style captions to a video clip using MoviePy.
+        
+        Args:
+            video_path: Path to the video file
+            transcript_segments: Transcript segments with word-level timing
+            start_time: Original clip start time (in source video)
+            end_time: Original clip end time (in source video)
+            output_path: Path to save the captioned video
+            jump_cut_segments: If provided, list of (start, end) tuples from the original
+                               video that were kept. Used to remap word timestamps.
         """
         video = VideoFileClip(video_path)
         
@@ -32,12 +72,27 @@ class Captioner:
                 w_start = w['start']
                 w_end = w['end']
                 if w_end > start_time and w_start < end_time:
-                    # Adjust timing relative to clip start
-                    words.append({
-                        'text': w['word'].strip(),
-                        'start': max(0, w_start - start_time),
-                        'end': min(end_time, w_end) - start_time
-                    })
+                    if jump_cut_segments:
+                        # Remap timestamps to the new jump-cut timeline
+                        new_start = self._remap_time_to_jumpcut_timeline(w_start, jump_cut_segments)
+                        new_end = self._remap_time_to_jumpcut_timeline(w_end, jump_cut_segments)
+                        
+                        # Skip words that fall in removed segments
+                        if new_start < 0 or new_end < 0:
+                            continue
+                        
+                        words.append({
+                            'text': w['word'].strip(),
+                            'start': new_start,
+                            'end': new_end
+                        })
+                    else:
+                        # No jump cuts - adjust timing relative to clip start
+                        words.append({
+                            'text': w['word'].strip(),
+                            'start': max(0, w_start - start_time),
+                            'end': min(end_time, w_end) - start_time
+                        })
 
         if not words:
             video.write_videofile(output_path, codec="libx264", audio_codec="aac")
@@ -62,6 +117,9 @@ class Captioner:
 
         clips_to_overlay = []
         
+        # Get video dimensions for positioning
+        video_w, video_h = video.size
+        
         # Create clips for each phrase
         for phrase in phrases:
             p_start = phrase[0]['start']
@@ -69,46 +127,39 @@ class Captioner:
             
             full_text = " ".join([w['text'] for w in phrase]).upper() # TikTok style is often uppercase
             
-            # Base text: White with background shadow/black stroke
-            base_txt = TextClip(
-                text=full_text,
+            # Use yellow text with black stroke for TikTok style
+            # Use method='caption' with a fixed width (80% of video width) 
+            # to allow for automatic wrapping if needed.
+            # Add extra newlines AND spaces for maximum safety padding against clipping
+            safe_text = f"\n {full_text} \n"
+            
+            active_txt = TextClip(
+                text=safe_text,
                 font=self.font_name,
                 font_size=self.font_size,
-                color='white',
-                stroke_color='black',
-                stroke_width=2,
-                method='label'
-            ).with_start(p_start).with_duration(p_end - p_start).with_position(('center', 0.8), relative=True)
-            
-            clips_to_overlay.append(base_txt)
-            
-            # Karaoke Highlight: Yellow word-by-word
-            # Since splitting font dimensions is hard in MoviePy TextClip without custom logic,
-            # we'll use a simpler but effective highlight: highlight the WHOLE phrase in yellow 
-            # for the duration of the current phrase. 
-            # To get word-by-word, we'd need to pre-split or use ImageMagick's pango.
-            
-            # Let's try word-by-word by creating sequential yellow clips of the same phrase.
-            # This is easier: for each word in the phrase, show the WHOLE phrase in yellow
-            # but ONLY during that word's timing. It's not perfect karaoke but it "flashes" nicely.
-            # Wait, that would just look like the whole line is yellow all the time if we aren't careful.
-            
-            # Better: just use yellow for the active phrase to start, it's very "TikTok".
-            active_txt = TextClip(
-                text=full_text,
-                font=self.font_name,
-                font_size=self.font_size + 5, # Slight pulse
                 color='yellow',
                 stroke_color='black',
-                stroke_width=2,
-                method='label'
-            ).with_start(p_start).with_duration(p_end - p_start).with_position(('center', 0.8), relative=True)
+                stroke_width=3,
+                method='caption',
+                text_align='center',
+                size=(int(video_w * 0.8), None) # Height None allows auto-expansion
+            )
             
-            # Actually, let's just use the yellow version as the primary.
-            clips_to_overlay = clips_to_overlay[:-1] # Remove white
+            # Use absolute positioning: 70% from top (Safe Lower Third)
+            txt_w, txt_h = active_txt.size
+            x_pos = (video_w - txt_w) // 2
+            y_pos = int(video_h * 0.70)
+            
+            # Additional safety: ensure it doesn't go off bottom edge (max 85%)
+            if y_pos + txt_h > int(video_h * 0.85):
+                y_pos = int(video_h * 0.85) - txt_h
+            
+            active_txt = active_txt.with_start(p_start).with_duration(p_end - p_start).with_position((x_pos, y_pos))
+            
             clips_to_overlay.append(active_txt)
 
-        result = CompositeVideoClip([video] + clips_to_overlay)
+        # Set size of composite to match base video explicitly
+        result = CompositeVideoClip([video] + clips_to_overlay, size=video.size)
         result.write_videofile(
             output_path, 
             codec="libx264", 

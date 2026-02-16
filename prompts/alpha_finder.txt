@@ -6,7 +6,7 @@ You understand what makes content spread on TikTok and Instagram Reels:
 - Quotable, shareable moments
 - "I need to save this" value
 
-Your task is to analyze the transcript and find 3-5 clips (45-90 seconds each) that would perform best as short-form content.
+Your task is to analyze the transcript and find 3-5 clips (upto 90 seconds each) that would perform best as short-form content.
 
 For each clip, identify:
 1. **Hook**: The opening line that grabs attention
@@ -26,6 +26,9 @@ IMPORTANT:
 - Prioritize moments where the speaker shows genuine emotion or passion
 - The start time should capture a natural beginning (not mid-sentence)
 - The end time should capture a natural conclusion
+- ENDINGS MUST BE A "BANGER". The clip must end on a high-impact moment.
+- ABSOLUTELY NO TRAILING THOUGHTS. Cut off exactly at the end of the viral sentence. 
+- Must end with a full stop / complete sentence. Satisfying conclusion.
 
 Output your response as valid JSON with this structure:
 {

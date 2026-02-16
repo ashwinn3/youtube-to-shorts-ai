@@ -1,5 +1,5 @@
 # requirements.txt
-yt-dlp>=2025.1.6
+yt-dlp>=2026.1.29
 openai>=1.59.0
 openai-whisper>=20250625
 moviepy>=2.2.1
