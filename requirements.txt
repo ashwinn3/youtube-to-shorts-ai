@@ -8,3 +8,5 @@ python-dotenv>=1.0.1
 mediapipe>=0.10.9
 opencv-python>=4.9.0
 numpy>=1.26.0
+fastapi>=0.116.0
+uvicorn[standard]>=0.32.0

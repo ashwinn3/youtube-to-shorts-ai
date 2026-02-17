@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from typing import Optional
 import yt_dlp
+from yt_dlp.utils import DownloadError
 
 from .utils import sanitize_filename, ensure_dir
 
@@ -40,21 +41,46 @@ class Downloader:
             'merge_output_format': 'mp4',
             'quiet': False,
             'no_warnings': False,
-            'ignoreerrors': True,  # Don't abort on non-critical errors
+            'noplaylist': True,
+            'retries': 3,
+            'fragment_retries': 3,
+            'extractor_retries': 3,
         }
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
+        cookiefile = os.getenv("BOK_YTDLP_COOKIEFILE")
+        if cookiefile:
+            ydl_opts['cookiefile'] = cookiefile
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                exit_code = ydl.download([url])
+        except DownloadError as exc:
+            message = str(exc)
+            if "403" in message or "Forbidden" in message:
+                raise RuntimeError(
+                    "YouTube returned HTTP 403 during download. "
+                    "This video may need browser cookies or may block this format. "
+                    "Set BOK_YTDLP_COOKIEFILE=/absolute/path/to/cookies.txt and retry."
+                ) from exc
+            raise RuntimeError(f"Failed to download video: {message}") from exc
+
+        if exit_code not in (0, None):
+            raise RuntimeError(f"yt-dlp exited with code {exit_code}")
 
         # Find the actual output file
         actual_path = output_path
         if not actual_path.exists():
-            # Try common variations
-            for ext in ['.mp4', '.mkv', '.webm', '']:
-                test_path = output_path.with_suffix(ext)
-                if test_path.exists():
-                    actual_path = test_path
-                    break
+            # Try common sibling files with the same title prefix.
+            candidates = []
+            for candidate in self.output_dir.glob(f"{safe_title}*"):
+                if not candidate.is_file():
+                    continue
+                if candidate.suffix.lower() in {'.mp4', '.mkv', '.webm', '.mov', '.m4v', '.avi'}:
+                    candidates.append(candidate)
+
+            if candidates:
+                candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+                actual_path = candidates[0]
         
         # If we found a file without extension, try to identify it or just use it
         if not actual_path.suffix and actual_path.exists():
@@ -63,6 +89,17 @@ class Downloader:
             if not new_path.exists():
                 actual_path.rename(new_path)
                 actual_path = new_path
+
+        if not actual_path.exists():
+            raise FileNotFoundError(
+                "Download finished but no local video file was found. "
+                "If you saw a 403/Forbidden error, retry with BOK_YTDLP_COOKIEFILE set."
+            )
+        if actual_path.stat().st_size == 0:
+            raise RuntimeError(
+                f"Downloaded file is empty: {actual_path}. "
+                "This usually indicates a blocked or interrupted download."
+            )
 
         return {
             'path': str(actual_path),

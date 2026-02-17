@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Youtube to Short clipper</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="side-menu">
+        <h1>Youtube to Short clipper</h1>
+
+        <nav class="section-nav" aria-label="Sections">
+          <button type="button" class="nav-link active" data-target="section-create">Create Run</button>
+          <button type="button" class="nav-link" data-target="section-runs">Runs Queue</button>
+          <button type="button" class="nav-link" data-target="section-details">Details</button>
+        </nav>
+      </aside>
+
+      <main class="workspace">
+        <section id="section-create" data-nav-section class="panel nav-section active">
+          <div class="panel-title-wrap">
+            <h2>Create Run</h2>
+            <p class="subtitle">Paste a YouTube URL and generate short clips.</p>
+          </div>
+
+          <form id="run-form">
+            <div class="quick-launch">
+              <label class="field-url">
+                YouTube URL
+                <input id="url" name="url" type="url" placeholder="https://youtube.com/watch?v=..." required />
+              </label>
+              <button type="submit" id="submit-btn" class="primary-btn">Create Shorts</button>
+            </div>
+
+            <details class="advanced-settings">
+              <summary>Advanced settings</summary>
+
+              <div class="grid two">
+                <label>
+                  Whisper model
+                  <select id="whisper_model" name="whisper_model">
+                    <option value="tiny">tiny</option>
+                    <option value="base" selected>base</option>
+                    <option value="small">small</option>
+                    <option value="medium">medium</option>
+                    <option value="large">large</option>
+                  </select>
+                </label>
+
+                <label>
+                  LLM model
+                  <input id="llm_model" name="llm_model" type="text" value="gpt-5.2" />
+                </label>
+              </div>
+
+              <div class="grid two">
+                <label>
+                  Max clips
+                  <input id="max_clips" name="max_clips" type="number" min="1" max="10" value="5" />
+                </label>
+
+                <label>
+                  Clip workers
+                  <input id="clip_workers" name="clip_workers" type="number" min="1" max="8" placeholder="auto" />
+                </label>
+              </div>
+
+              <div class="switches">
+                <label class="switch"><input id="vertical" type="checkbox" checked /> Vertical 9:16</label>
+                <label class="switch"><input id="add_captions" type="checkbox" checked /> Burn captions</label>
+              </div>
+            </details>
+          </form>
+
+          <div id="form-status" class="status-line muted">Waiting for input.</div>
+        </section>
+
+        <section id="section-runs" data-nav-section class="panel nav-section">
+          <div class="panel-head">
+            <h2>Runs Queue</h2>
+            <span id="health-pill" class="pill">Checking...</span>
+          </div>
+          <div id="runs-list" class="runs-list"></div>
+        </section>
+
+        <section id="section-details" data-nav-section class="panel nav-section">
+          <div class="panel-head">
+            <h2>Details</h2>
+            <span id="selected-id" class="mono"></span>
+          </div>
+
+          <div id="run-details" class="details-empty">Select a run to inspect progress and output.</div>
+          <div id="result-area"></div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

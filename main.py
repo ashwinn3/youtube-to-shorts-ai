@@ -10,6 +10,7 @@ import json
 import sys
 from pathlib import Path
 from datetime import datetime
+from typing import Callable, Optional
 
 from src.downloader import Downloader
 from src.transcriber import Transcriber
@@ -75,6 +76,7 @@ def process_video(
     max_clips: int = 5,
     add_captions: bool = True,
     clip_workers: int | None = None,
+    progress_callback: Optional[Callable[[str, int, str], None]] = None,
 ) -> dict:
     """
     Process a video through the full pipeline.
@@ -96,13 +98,22 @@ def process_video(
     print("BoK - Bump of Knowledge: Viral Clip Generator")
     print("=" * 60)
 
+    def emit_progress(step: str, progress: int, message: str) -> None:
+        if progress_callback:
+            progress_callback(step, progress, message)
+
+    emit_progress("starting", 1, "Initializing run")
+
     # Step 1: Download
+    emit_progress("download", 5, "Downloading source video")
     print("\n📥 Step 1: Downloading video...")
     downloader = Downloader(downloads_dir)
     video_info = downloader.download(url)
     print(f"   Downloaded: {video_info['title']}")
+    emit_progress("download", 20, f"Downloaded: {video_info['title']}")
 
     # Step 2: Prepare Output Directory
+    emit_progress("prepare", 25, "Preparing workspace")
     print("\n📁 Step 2: Preparing workspace...")
     video_name = sanitize_filename(video_info['title'])
     output_video_dir = Path(output_dir) / video_name
@@ -110,24 +121,30 @@ def process_video(
     transcript_path = output_video_dir / "transcript.json"
 
     # Step 3: Transcribe
+    emit_progress("transcribe", 30, "Transcribing audio")
     print("\n📝 Step 3: Transcribing...")
     if transcript_path.exists():
         print(f"   Found existing transcript: {transcript_path}")
         from src.utils import load_json
         transcript = load_json(transcript_path)
+        emit_progress("transcribe", 55, "Loaded existing transcript")
     else:
         transcriber = Transcriber(whisper_model)
         transcript = transcriber.transcribe(video_info['path'])
         save_json(transcript, transcript_path)
         print(f"   Transcribed {len(transcript['segments'])} segments")
+        emit_progress("transcribe", 55, f"Transcribed {len(transcript['segments'])} segments")
 
     # Step 4: Find Alpha
+    emit_progress("analyze", 60, "Analyzing transcript for viral clips")
     print("\n🔍 Step 4: Finding viral clips...")
     finder = AlphaFinder(model=llm_model)
     clips_result = finder.find_clips(transcript, max_clips=max_clips)
     print(f"   Found {len(clips_result['clips'])} clips")
+    emit_progress("analyze", 75, f"Found {len(clips_result['clips'])} candidate clips")
 
     # Step 5: Extract Clips
+    emit_progress("extract", 80, "Extracting clips")
     print("\n✂️  Step 5: Extracting clips...")
     clipper = Clipper(output_dir)
     extracted_clips = clipper.extract_clips_from_analysis(
@@ -139,8 +156,11 @@ def process_video(
         add_captions=add_captions,
         max_workers=clip_workers,
     )
+    successful_clips = len([c for c in extracted_clips if 'error' not in c])
+    emit_progress("extract", 95, f"Extracted {successful_clips} clips")
 
     # Step 6: Generate Summary
+    emit_progress("finalize", 98, "Writing manifest and summary")
     print("\n📄 Step 6: Generating summary...")
     
     # Save manifest
@@ -162,6 +182,7 @@ def process_video(
     print(f"   Output: {output_video_dir}")
     print(f"   Clips: {len([c for c in extracted_clips if 'error' not in c])}")
     print("=" * 60)
+    emit_progress("complete", 100, "Run completed")
 
     return {
         'video_info': video_info,

@@ -53,6 +53,79 @@ python main.py "URL" \
   --no-vertical              # Keep original aspect ratio
 ```
 
+## Web App (Local MVP)
+
+Run backend API and UI separately on localhost.
+
+### Prerequisites
+- Python 3.10+
+- Node.js 18+ (for UI dev server)
+- FFmpeg installed and in `PATH`
+- OpenAI API key in `.env`
+
+### 1) Start the backend API
+```bash
+source venv/bin/activate
+pip install -r requirements.txt
+uvicorn server.app:app --reload --port 8000
+```
+
+If YouTube returns `403 Forbidden` on certain videos, export browser cookie file path:
+```bash
+export BOK_YTDLP_COOKIEFILE=/absolute/path/to/cookies.txt
+```
+
+### 2) Start the UI (separate terminal)
+```bash
+cd ui
+npm install
+npm run dev
+```
+
+### 3) Open the app
+- UI: `http://127.0.0.1:5173`
+- API: `http://127.0.0.1:8000`
+
+Core API endpoints:
+- `POST /api/v1/runs`
+- `GET /api/v1/runs`
+- `GET /api/v1/runs/{run_id}`
+- `GET /api/v1/runs/{run_id}/result`
+- `POST /api/v1/runs/{run_id}/cancel` (queued runs only)
+
+### SQLite DB (run history queue)
+
+The local web app stores run metadata in:
+- `data/bok.sqlite3`
+
+Use the helper script:
+```bash
+# Run stats by status
+python scripts/runs_db.py stats
+
+# List latest runs
+python scripts/runs_db.py list --limit 20
+
+# List only failed runs
+python scripts/runs_db.py list --status failed --limit 50
+
+# Delete all failed runs
+python scripts/runs_db.py delete-failed --yes
+
+# Delete only failed runs older than 7 days
+python scripts/runs_db.py delete-failed --older-than-days 7 --yes
+
+# Delete one run by id
+python scripts/runs_db.py delete-run --id <run_id> --yes
+```
+
+Raw sqlite3 alternative:
+```bash
+sqlite3 data/bok.sqlite3 "SELECT id, status, created_at, url FROM runs ORDER BY created_at DESC LIMIT 20;"
+sqlite3 data/bok.sqlite3 "DELETE FROM runs WHERE status='failed';"
+sqlite3 data/bok.sqlite3 "VACUUM;"
+```
+
 ## Output Structure
 
 ```
@@ -70,6 +143,10 @@ output/
 ```
 bok_project/
 ├── main.py              # CLI entry point
+├── server/              # FastAPI app + SQLite worker queue
+├── ui/                  # Local frontend app (Vite)
+├── scripts/
+│   └── runs_db.py       # DB maintenance helper
 ├── src/
 │   ├── downloader.py    # yt-dlp wrapper
 │   ├── transcriber.py   # Whisper integration
@@ -80,6 +157,7 @@ bok_project/
 │   └── alpha_finder.txt # LLM prompt template
 ├── downloads/           # Downloaded videos (git-ignored)
 ├── output/              # Generated clips (git-ignored)
+├── data/                # SQLite db (git-ignored)
 ├── requirements.txt
 └── .env                 # API keys (git-ignored)
 ```
