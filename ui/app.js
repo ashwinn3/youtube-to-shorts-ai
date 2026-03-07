@@ -1,423 +1,615 @@
-const apiBase = "/api/v1";
+/* =========================================================
+   ClipForge — Main Application Logic
+   ========================================================= */
+
+const API = "/api/v1";
 
 const state = {
-  selectedRunId: null,
-  resultCache: new Map(),
-  runs: [],
+	runs: [],
+	resultCache: new Map(), // run_id → result
+	expandedRuns: new Set(), // run_id set
+	lastSnapshot: "", // fingerprint to skip no-op rerenders
 };
 
+/* ── DOM refs ── */
 const el = {
-  form: document.getElementById("run-form"),
-  submitBtn: document.getElementById("submit-btn"),
-  formStatus: document.getElementById("form-status"),
-  runsList: document.getElementById("runs-list"),
-  details: document.getElementById("run-details"),
-  resultArea: document.getElementById("result-area"),
-  selectedId: document.getElementById("selected-id"),
-  healthPill: document.getElementById("health-pill"),
+	form: document.getElementById("run-form"),
+	submitBtn: document.getElementById("submit-btn"),
+	formStatus: document.getElementById("form-status"),
+	runsList: document.getElementById("runs-list"),
+	healthPill: document.getElementById("health-pill"),
 };
 
-const nav = {
-  links: Array.from(document.querySelectorAll(".nav-link")),
-  sections: Array.from(document.querySelectorAll("[data-nav-section]")),
-};
+/* ── Helpers ── */
 
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+function esc(v) {
+	return String(v ?? "")
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll(">", "&gt;")
+		.replaceAll('"', "&quot;")
+		.replaceAll("'", "&#39;");
 }
 
-function setFormStatus(message, tone = "muted") {
-  el.formStatus.textContent = message;
-  el.formStatus.className = `status-line ${tone}`;
+function fmtDate(ts) {
+	if (!ts) return "—";
+	const d = new Date(ts);
+	if (Number.isNaN(d.getTime())) return ts;
+	return (
+		d.toLocaleDateString(undefined, {
+			month: "short",
+			day: "numeric",
+			year: "numeric",
+		}) +
+		" · " +
+		d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+	);
 }
 
-function humanizeStatus(status) {
-  const raw = String(status || "unknown");
-  return raw
-    .split("_")
-    .filter(Boolean)
-    .map((part) => part[0].toUpperCase() + part.slice(1))
-    .join(" ");
+function fmtDuration(startTs, endTs) {
+	if (!startTs || !endTs) return null;
+	const ms = new Date(endTs) - new Date(startTs);
+	if (!Number.isFinite(ms) || ms < 0) return null;
+	const secs = Math.floor(ms / 1000);
+	if (secs < 60) return `${secs}s`;
+	const mins = Math.floor(secs / 60);
+	const rem = secs % 60;
+	if (mins < 60) return `${mins}m ${rem}s`;
+	const hrs = Math.floor(mins / 60);
+	return `${hrs}h ${mins % 60}m`;
 }
 
-function statusClass(status) {
-  const key = String(status || "unknown").toLowerCase();
-  const known = ["queued", "running", "completed", "failed", "canceled"];
-  return known.includes(key) ? key : "unknown";
+function humanStatus(s) {
+	const raw = String(s || "unknown");
+	return raw
+		.split("_")
+		.filter(Boolean)
+		.map((p) => p[0].toUpperCase() + p.slice(1))
+		.join(" ");
 }
 
-function formatNumber(value, fallback = "-") {
-  const num = Number(value);
-  return Number.isFinite(num) ? String(num) : fallback;
+function statusCls(s) {
+	const k = String(s || "unknown").toLowerCase();
+	return ["queued", "running", "completed", "failed", "canceled"].includes(k)
+		? k
+		: "unknown";
 }
 
-function setActiveNavSection(sectionId) {
-  let hasMatch = false;
-
-  nav.links.forEach((link) => {
-    const isActive = link.dataset.target === sectionId;
-    link.classList.toggle("active", isActive);
-    link.setAttribute("aria-current", isActive ? "page" : "false");
-    hasMatch = hasMatch || isActive;
-  });
-
-  nav.sections.forEach((section) => {
-    const isActive = section.id === sectionId;
-    section.classList.toggle("active", isActive);
-    hasMatch = hasMatch || isActive;
-  });
-
-  if (!hasMatch && nav.sections.length > 0) {
-    setActiveNavSection(nav.sections[0].id);
-  }
+function truncUrl(url, max = 72) {
+	const s = String(url ?? "");
+	if (s.length <= max) return s;
+	return `${s.slice(0, max - 15)}…${s.slice(-12)}`;
 }
 
-function initSectionNavigation() {
-  if (!nav.links.length || !nav.sections.length) return;
-
-  const defaultSection =
-    nav.links.find((link) => link.classList.contains("active"))?.dataset.target || nav.sections[0].id;
-  setActiveNavSection(defaultSection);
-
-  nav.links.forEach((link) => {
-    link.addEventListener("click", () => {
-      const targetId = link.dataset.target;
-      if (!targetId) return;
-      const section = document.getElementById(targetId);
-      if (!section) return;
-      setActiveNavSection(targetId);
-      section.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
-  });
+function setStatus(msg, tone = "") {
+	el.formStatus.textContent = msg;
+	el.formStatus.className = `form-status ${tone}`;
 }
 
-async function fetchJson(url, options = {}) {
-  const response = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+/* ── API ── */
 
-  if (!response.ok) {
-    let detail = `${response.status} ${response.statusText}`;
-    try {
-      const body = await response.json();
-      if (body?.detail) {
-        detail = body.detail;
-      }
-    } catch {
-      // no-op
-    }
-    throw new Error(detail);
-  }
-
-  return response.json();
+async function api(url, opts = {}) {
+	const r = await fetch(url, {
+		headers: { "Content-Type": "application/json" },
+		...opts,
+	});
+	if (!r.ok) {
+		let detail = `${r.status} ${r.statusText}`;
+		try {
+			const b = await r.json();
+			if (b?.detail) detail = b.detail;
+		} catch {}
+		throw new Error(detail);
+	}
+	return r.json();
 }
 
-function updateQueuePill() {
-  const queued = state.runs.filter((run) => run.status === "queued").length;
-  const running = state.runs.filter((run) => run.status === "running").length;
-  const active = queued + running;
+/* ── Health pill ── */
 
-  if (active > 0) {
-    el.healthPill.className = "pill busy";
-    el.healthPill.textContent = `${queued} queued · ${running} running`;
-    return;
-  }
-
-  el.healthPill.className = "pill idle";
-  el.healthPill.textContent = "Idle";
+function updateHealth() {
+	const q = state.runs.filter((r) => r.status === "queued").length;
+	const running = state.runs.filter((r) => r.status === "running").length;
+	if (q + running > 0) {
+		el.healthPill.className = "health-pill busy";
+		el.healthPill.textContent = `${q} queued · ${running} running`;
+	} else {
+		el.healthPill.className = "health-pill idle";
+		el.healthPill.textContent = "Idle";
+	}
 }
 
-function formatDate(ts) {
-  if (!ts) return "-";
-  const date = new Date(ts);
-  if (Number.isNaN(date.getTime())) return ts;
-  return date.toLocaleString();
+/* ── Render ── */
+
+function buildSnapshot() {
+	// Lightweight fingerprint: run ids + statuses + progress + expanded set + cached result ids
+	const parts = state.runs.map(
+		(r) =>
+			`${r.id}|${r.status}|${r.progress}|${r.current_step}|${r.error || ""}`,
+	);
+	const expanded = [...state.expandedRuns].sort().join(",");
+	const cached = [...state.resultCache.keys()].sort().join(",");
+	return `${parts.join(";")}#${expanded}#${cached}`;
 }
 
-function truncateMiddle(value, maxLen = 58) {
-  const text = String(value ?? "");
-  if (text.length <= maxLen) return text;
-  return `${text.slice(0, maxLen - 18)}...${text.slice(-15)}`;
+function tryPatchInPlace() {
+	// Surgically update progress bars & status text without a full re-render.
+	// Returns true if every active run was patched successfully (no full render needed).
+	for (const run of state.runs) {
+		if (run.status !== "running" && run.status !== "queued") continue;
+		const card = el.runsList.querySelector(`[data-card-id="${run.id}"]`);
+		if (!card) return false; // card doesn't exist yet, need full render
+		const stepEl = card.querySelector(".run-progress-top span:first-child");
+		const pctEl = card.querySelector(".run-progress-top span:last-child");
+		const fillEl = card.querySelector(".run-progress-fill");
+		const msgEl = card.querySelector(".run-message");
+		if (!stepEl || !pctEl || !fillEl) return false;
+		const progress = Math.max(0, Math.min(100, Number(run.progress) || 0));
+		stepEl.textContent = run.current_step || "Waiting…";
+		pctEl.textContent = `${progress}%`;
+		fillEl.style.width = `${progress}%`;
+		if (msgEl) msgEl.textContent = run.message || "";
+	}
+	return true;
 }
 
-function renderRuns() {
-  const items = state.runs;
-  if (!items.length) {
-    el.runsList.innerHTML = `<div class="details-empty">No runs yet. Start one from the form.</div>`;
-    return;
-  }
+function renderRuns(force = false) {
+	const snapshot = buildSnapshot();
+	if (!force && snapshot === state.lastSnapshot) return; // nothing changed
 
-  el.runsList.innerHTML = items
-    .map((run) => {
-      const active = run.id === state.selectedRunId ? "active" : "";
-      const runStatusClass = statusClass(run.status);
-      const progress = formatNumber(run.progress, "0");
-      const message = escapeHtml(run.message || "Queued and waiting for workers.");
-      return `
-        <article class="run-item ${active}" data-run-id="${run.id}">
-          <div class="top">
-            <strong class="run-title">${escapeHtml(truncateMiddle(run.url, 80))}</strong>
-            <span class="badge ${runStatusClass}">${escapeHtml(humanizeStatus(run.status))}</span>
-          </div>
-          <div class="run-meta">
-            <span>${escapeHtml(formatDate(run.created_at))}</span>
-            <span>${escapeHtml(progress)}%</span>
-          </div>
-          <div class="run-progress">
-            <div class="run-progress-fill" style="width:${escapeHtml(progress)}%"></div>
-          </div>
-          <div class="run-message">${message}</div>
-        </article>
-      `;
-    })
-    .join("");
+	// Check if the only changes are progress updates on active runs
+	if (!force && state.lastSnapshot) {
+		const oldParts = state.lastSnapshot.split("#");
+		const newParts = snapshot.split("#");
+		// If expanded set and result cache haven't changed, try patching in-place
+		if (oldParts[1] === newParts[1] && oldParts[2] === newParts[2]) {
+			// Check if only progress/step changed (no new runs, no status transitions)
+			const oldRuns = oldParts[0].split(";").map((s) => {
+				const p = s.split("|");
+				return { id: p[0], status: p[1] };
+			});
+			const newRuns = newParts[0].split(";").map((s) => {
+				const p = s.split("|");
+				return { id: p[0], status: p[1] };
+			});
+			const sameStructure =
+				oldRuns.length === newRuns.length &&
+				oldRuns.every(
+					(o, i) => o.id === newRuns[i].id && o.status === newRuns[i].status,
+				);
+			if (sameStructure && tryPatchInPlace()) {
+				state.lastSnapshot = snapshot;
+				return;
+			}
+		}
+	}
 
-  el.runsList.querySelectorAll(".run-item").forEach((item) => {
-    item.addEventListener("click", () => {
-      const runId = item.getAttribute("data-run-id");
-      if (!runId) return;
-      state.selectedRunId = runId;
-      renderRuns();
-      setActiveNavSection("section-details");
-      refreshSelectedRun().catch((error) => {
-        el.details.innerHTML = `<div class="error">${escapeHtml(error.message)}</div>`;
-      });
-    });
-  });
+	state.lastSnapshot = snapshot;
+
+	if (!state.runs.length) {
+		el.runsList.innerHTML = `<div class="runs-empty">No runs yet. Paste a URL above to get started!</div>`;
+		return;
+	}
+
+	reconcileCards();
 }
 
-function renderRunDetails(run) {
-  el.selectedId.textContent = run.id;
+function attachCardListeners(container) {
+	container.querySelectorAll("[data-expand-btn]").forEach((btn) => {
+		btn.addEventListener("click", () => toggleExpand(btn.dataset.expandBtn));
+	});
+	container
+		.querySelectorAll(".run-card-header[data-card-id]")
+		.forEach((hdr) => {
+			hdr.addEventListener("click", () => toggleExpand(hdr.dataset.cardId));
+		});
+}
 
-  const progress = Math.max(0, Math.min(100, Number(run.progress) || 0));
-  const runStatusClass = statusClass(run.status);
+function reconcileCards() {
+	// Build desired cards keyed by run id
+	const desiredIds = state.runs.map((r) => r.id);
+	const desiredHtml = new Map();
+	for (const run of state.runs) {
+		desiredHtml.set(run.id, buildRunCard(run));
+	}
 
-  const detailRows = [
-    {
-      label: "Status",
-      value: `<span class="badge ${runStatusClass}">${escapeHtml(humanizeStatus(run.status))}</span>`,
-    },
-    { label: "Current Step", value: escapeHtml(run.current_step || "-") },
-    { label: "Message", value: escapeHtml(run.message || "-") },
-    { label: "Created", value: escapeHtml(formatDate(run.created_at)) },
-    { label: "Started", value: escapeHtml(formatDate(run.started_at)) },
-    { label: "Finished", value: escapeHtml(formatDate(run.finished_at)) },
-    { label: "Output", value: `<span class="mono">${escapeHtml(run.output_dir || "-")}</span>` },
-  ];
+	// Index existing cards by run id
+	const existingCards = new Map();
+	el.runsList
+		.querySelectorAll("article.run-card[data-run-id]")
+		.forEach((card) => {
+			existingCards.set(card.dataset.runId, card);
+		});
 
-  const detailsHtml = detailRows
-    .map(
-      (row) => `
-        <article class="detail-item">
-          <p class="detail-label">${row.label}</p>
-          <p class="detail-value">${row.value}</p>
-        </article>
-      `,
-    )
-    .join("");
+	// Remove cards that are no longer in the list
+	for (const [id, card] of existingCards) {
+		if (!desiredHtml.has(id)) {
+			card.remove();
+			existingCards.delete(id);
+		}
+	}
 
-  const errorBlock = run.error ? `<div class="error">${escapeHtml(run.error)}</div>` : "";
+	// Add / update cards in order
+	let prevNode = null;
+	for (const runId of desiredIds) {
+		const html = desiredHtml.get(runId);
+		const existing = existingCards.get(runId);
 
-  el.details.innerHTML = `
-    <div class="details-grid">${detailsHtml}</div>
-    <div class="progress-wrap">
-      <div class="progress-meta">
-        <span>Progress</span>
-        <span>${progress}%</span>
+		if (existing) {
+			// Check if the card has a video that's currently playing or has progress
+			const activeVideo = existing.querySelector("video");
+			const videoIsActive =
+				activeVideo && (!activeVideo.paused || activeVideo.currentTime > 0.5);
+
+			if (videoIsActive) {
+				// Leave the card completely untouched to preserve video playback
+				prevNode = existing;
+				continue;
+			}
+
+			// Compare HTML — only swap if content changed
+			if (existing.outerHTML !== html) {
+				const tmp = document.createElement("div");
+				tmp.innerHTML = html;
+				const newCard = tmp.firstElementChild;
+				existing.replaceWith(newCard);
+				attachCardListeners(newCard);
+				prevNode = newCard;
+			} else {
+				prevNode = existing;
+			}
+		} else {
+			// New card — insert in correct position
+			const tmp = document.createElement("div");
+			tmp.innerHTML = html;
+			const newCard = tmp.firstElementChild;
+			if (prevNode?.nextSibling) {
+				el.runsList.insertBefore(newCard, prevNode.nextSibling);
+			} else if (!prevNode) {
+				el.runsList.prepend(newCard);
+			} else {
+				el.runsList.appendChild(newCard);
+			}
+			attachCardListeners(newCard);
+			prevNode = newCard;
+		}
+	}
+}
+
+function buildRunCard(run) {
+	const cls = statusCls(run.status);
+	const isExpanded = state.expandedRuns.has(run.id);
+	const result = state.resultCache.get(run.id);
+	const duration = fmtDuration(run.started_at, run.finished_at);
+	const progress = Math.max(0, Math.min(100, Number(run.progress) || 0));
+
+	// Progress section (for in-progress / queued runs)
+	let progressHtml = "";
+	if (run.status === "running" || run.status === "queued") {
+		progressHtml = `
+      <div class="run-progress-wrap">
+        <div class="run-progress-top">
+          <span>${esc(run.current_step || "Waiting…")}</span>
+          <span>${progress}%</span>
+        </div>
+        <div class="run-progress-bar"><div class="run-progress-fill" style="width:${progress}%"></div></div>
+        <div class="run-message">${esc(run.message || "")}</div>
       </div>
-      <div class="progress-bar"><div class="progress-fill" style="width:${progress}%"></div></div>
+    `;
+	}
+
+	// Error block — truncated in collapsed view
+	let errorHtml = "";
+	if (run.error && !isExpanded) {
+		const firstLine = run.error.split("\n").filter(Boolean)[0] || run.error;
+		const short =
+			firstLine.length > 120 ? `${firstLine.slice(0, 120)}…` : firstLine;
+		errorHtml = `<div class="error-block error-collapsed">${esc(short)}</div>`;
+	}
+
+	// Thumbnail strip for completed runs with results
+	let thumbHtml = "";
+	if (result && Array.isArray(result.clips) && result.clips.length > 0) {
+		const clips = result.clips;
+		const thumbItems = clips
+			.map((clip) => {
+				const src = clip.media_url ? esc(clip.media_url) : "";
+				if (!src) return "";
+				return `<div class="thumb-item"><video preload="metadata" src="${src}#t=0.5" muted tabindex="-1"></video></div>`;
+			})
+			.filter(Boolean)
+			.join("");
+
+		if (thumbItems) {
+			thumbHtml = `
+        <div class="clip-count-label">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="17" x2="22" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/></svg>
+          ${clips.length} clip${clips.length !== 1 ? "s" : ""} generated
+        </div>
+        <div class="thumb-strip">${thumbItems}</div>
+      `;
+		}
+	}
+
+	// Meta row
+	const metaParts = [`<span>${esc(fmtDate(run.created_at))}</span>`];
+	if (duration)
+		metaParts.push(
+			`<span class="separator">·</span><span>⏱ ${esc(duration)}</span>`,
+		);
+
+	// Expand button (for completed / failed runs)
+	const canExpand = run.status === "completed" || run.status === "failed";
+	let expandBtnHtml = "";
+	if (canExpand) {
+		expandBtnHtml = `
+      <button class="expand-toggle ${isExpanded ? "open" : ""}" data-expand-btn="${run.id}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+        ${isExpanded ? "Hide details" : "Show details"}
+      </button>
+    `;
+	}
+
+	// Detail body (expanded)
+	let detailBody = "";
+	if (isExpanded) {
+		detailBody = buildExpandedDetail(run, result);
+	}
+
+	return `
+    <article class="run-card" data-run-id="${run.id}">
+      <div class="run-card-header" data-card-id="${canExpand ? run.id : ""}">
+        <div class="run-top-row">
+          <span class="run-title">${esc(truncUrl(run.url, 80))}</span>
+          <span class="badge ${cls}">${esc(humanStatus(run.status))}</span>
+        </div>
+        <div class="run-meta-row">${metaParts.join("")}</div>
+        ${progressHtml}
+        ${errorHtml}
+        ${thumbHtml}
+      </div>
+      ${expandBtnHtml}
+      ${detailBody}
+    </article>
+  `;
+}
+
+function buildExpandedDetail(run, result) {
+	const duration = fmtDuration(run.started_at, run.finished_at);
+
+	// Detail grid
+	const cells = [
+		{
+			label: "Status",
+			value: `<span class="badge ${statusCls(run.status)}">${esc(humanStatus(run.status))}</span>`,
+		},
+		{ label: "Created", value: esc(fmtDate(run.created_at)) },
+		{ label: "Started", value: esc(fmtDate(run.started_at)) },
+		{ label: "Finished", value: esc(fmtDate(run.finished_at)) },
+		...(duration ? [{ label: "Time Taken", value: esc(duration) }] : []),
+		...(run.output_dir
+			? [
+					{
+						label: "Output",
+						value: `<span class="mono">${esc(run.output_dir)}</span>`,
+					},
+				]
+			: []),
+	];
+
+	const gridHtml = cells
+		.map(
+			(c) =>
+				`<div class="detail-cell"><div class="detail-cell-label">${c.label}</div><div class="detail-cell-value">${c.value}</div></div>`,
+		)
+		.join("");
+
+	// Result area
+	let resultHtml = "";
+	if (result) {
+		resultHtml = buildResultSection(result);
+	} else if (run.status === "failed") {
+		resultHtml = `<div class="runs-empty" style="margin-top:14px">No result available for this failed run.</div>`;
+	}
+
+	// Full error (only shown in expanded view)
+	const fullErrorHtml = run.error
+		? `<div class="error-block">${esc(run.error)}</div>`
+		: "";
+
+	return `
+    <div class="run-detail-body visible">
+      <div class="detail-grid">${gridHtml}</div>
+      ${fullErrorHtml}
+      ${resultHtml}
     </div>
-    ${errorBlock}
   `;
 }
 
-function renderResult(result) {
-  const videoInfo = result.video_info || {};
-  const clips = Array.isArray(result.clips) ? result.clips : [];
-  const clipCount = Number(result.clip_count ?? clips.length) || 0;
-  const successfulClips = Number(result.successful_clips ?? clips.filter((clip) => !clip.error).length) || 0;
-  const analysisNotes = result.analysis_notes || "No analysis notes were generated.";
+function buildResultSection(result) {
+	const info = result.video_info || {};
+	const clips = Array.isArray(result.clips) ? result.clips : [];
+	const clipCount = Number(result.clip_count ?? clips.length) || 0;
+	const successCount =
+		Number(result.successful_clips ?? clips.filter((c) => !c.error).length) ||
+		0;
+	const notes = result.analysis_notes || "";
 
-  const clipsHtml = clips
-    .map((clip) => {
-      const tags = Array.isArray(clip.tags) ? clip.tags.filter(Boolean) : [];
-      const mediaUrl = clip.media_url ? escapeHtml(clip.media_url) : "";
-      const videoTag = mediaUrl
-        ? `<video controls preload="metadata" src="${mediaUrl}"></video>`
-        : `<div class="details-empty">No video URL for this clip.</div>`;
-      const errorText = clip.error ? `<div class="error">${escapeHtml(clip.error)}</div>` : "";
-      const tagsHtml = tags.length
-        ? `<div class="tag-row">${tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("")}</div>`
-        : "";
+	const clipsHtml = clips
+		.map((clip) => {
+			const tags = Array.isArray(clip.tags) ? clip.tags.filter(Boolean) : [];
+			const mediaUrl = clip.media_url ? esc(clip.media_url) : "";
+			const videoTag = mediaUrl
+				? `<video controls preload="metadata" src="${mediaUrl}"></video>`
+				: `<div class="runs-empty">No video</div>`;
+			const errorTag = clip.error
+				? `<div class="error-block">${esc(clip.error)}</div>`
+				: "";
+			const tagsHtml = tags.length
+				? `<div class="tag-row">${tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div>`
+				: "";
 
-      return `
-        <article class="clip-card">
-          ${videoTag}
+			return `
+      <article class="clip-card">
+        ${videoTag}
+        <div class="clip-card-body">
           <div class="clip-head">
-            <strong>Clip ${escapeHtml(clip.clip_number || "-")}</strong>
-            <span class="score-pill">Score ${escapeHtml(formatNumber(clip.virality_score))}</span>
+            <span class="clip-number">Clip ${esc(clip.clip_number || "—")}</span>
+            <span class="score-pill">Score ${esc(String(clip.virality_score ?? "—"))}</span>
           </div>
-          <div class="clip-meta">
-            <span>${escapeHtml(clip.start_time || "-")} → ${escapeHtml(clip.end_time || "-")}</span>
-          </div>
+          <div class="clip-time">${esc(clip.start_time || "—")} → ${esc(clip.end_time || "—")}</div>
           ${tagsHtml}
-          <div class="clip-hook">${escapeHtml(clip.hook || "No hook text available.")}</div>
-          ${errorText}
-        </article>
-      `;
-    })
-    .join("");
+          <div class="clip-hook">${esc(clip.hook || "")}</div>
+          ${errorTag}
+        </div>
+      </article>
+    `;
+		})
+		.join("");
 
-  el.resultArea.innerHTML = `
-    <section class="result-head">
-      <header class="result-top">
-        <h3>${escapeHtml(videoInfo.title || "Run Result")}</h3>
-        <div class="muted">Channel: ${escapeHtml(videoInfo.channel || "Unknown")}</div>
-        <p class="result-notes">${escapeHtml(analysisNotes)}</p>
-      </header>
-
-      <div class="result-summary">
-        <article class="metric-card">
-          <p class="metric-label">Clips Generated</p>
-          <p class="metric-value">${escapeHtml(String(successfulClips))}</p>
-        </article>
-        <article class="metric-card">
-          <p class="metric-label">Requested Clips</p>
-          <p class="metric-value">${escapeHtml(String(clipCount))}</p>
-        </article>
+	return `
+    <div class="result-header">
+      <div class="result-title">${esc(info.title || "Run Result")}</div>
+      <div class="result-channel">Channel: ${esc(info.channel || "Unknown")}</div>
+      ${notes ? `<p class="result-notes">${esc(notes)}</p>` : ""}
+      <div class="metrics-row">
+        <div class="metric-box">
+          <div class="metric-box-label">Clips Generated</div>
+          <div class="metric-box-value">${successCount}</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-box-label">Requested</div>
+          <div class="metric-box-value">${clipCount}</div>
+        </div>
       </div>
-
-      <div class="artifacts">
-        <div class="artifact-row mono">manifest: ${escapeHtml(result.artifacts?.manifest_path || "-")}</div>
-        <div class="artifact-row mono">summary: ${escapeHtml(result.artifacts?.summary_path || "-")}</div>
-      </div>
-
-      <div class="clips-grid">${clipsHtml || '<div class="details-empty">No clips available for this run.</div>'}</div>
-    </section>
+      <div class="clips-grid">${clipsHtml || '<div class="runs-empty">No clips available.</div>'}</div>
+    </div>
   `;
+}
+
+/* ── Expand / Collapse ── */
+
+async function toggleExpand(runId) {
+	if (!runId) return;
+	if (state.expandedRuns.has(runId)) {
+		state.expandedRuns.delete(runId);
+	} else {
+		state.expandedRuns.add(runId);
+		// Ensure we have the result cached
+		if (!state.resultCache.has(runId)) {
+			const run = state.runs.find((r) => r.id === runId);
+			if (run && run.status === "completed" && run.result_available) {
+				try {
+					const result = await api(`${API}/runs/${runId}/result`);
+					state.resultCache.set(runId, result);
+				} catch {
+					/* silently fail */
+				}
+			}
+		}
+	}
+	renderRuns(true); // force render after expand toggle
+}
+
+/* ── Data fetching ── */
+
+async function fetchResults() {
+	// Pre-fetch results for completed runs to show thumbnails
+	const completedRuns = state.runs.filter(
+		(r) =>
+			r.status === "completed" &&
+			r.result_available &&
+			!state.resultCache.has(r.id),
+	);
+	await Promise.allSettled(
+		completedRuns.map(async (run) => {
+			try {
+				const result = await api(`${API}/runs/${run.id}/result`);
+				state.resultCache.set(run.id, result);
+			} catch {
+				/* ignore */
+			}
+		}),
+	);
 }
 
 async function refreshRuns() {
-  const data = await fetchJson(`${apiBase}/runs?limit=30`);
-  state.runs = data.items || [];
-
-  if (state.selectedRunId && !state.runs.some((run) => run.id === state.selectedRunId)) {
-    state.selectedRunId = state.runs[0]?.id || null;
-  }
-
-  if (!state.selectedRunId && state.runs.length > 0) {
-    state.selectedRunId = state.runs[0].id;
-  }
-
-  renderRuns();
-  updateQueuePill();
-}
-
-async function refreshSelectedRun() {
-  if (!state.selectedRunId) {
-    el.selectedId.textContent = "";
-    el.details.innerHTML = '<div class="details-empty">Select a run to inspect progress and output.</div>';
-    el.resultArea.innerHTML = "";
-    return;
-  }
-
-  const run = await fetchJson(`${apiBase}/runs/${state.selectedRunId}`);
-  renderRunDetails(run);
-
-  if (run.status === "completed") {
-    if (!state.resultCache.has(run.id)) {
-      const result = await fetchJson(`${apiBase}/runs/${run.id}/result`);
-      state.resultCache.set(run.id, result);
-    }
-    renderResult(state.resultCache.get(run.id));
-    return;
-  }
-
-  if (run.status === "failed") {
-    el.resultArea.innerHTML = '<div class="details-empty">No result package was generated for this failed run.</div>';
-    return;
-  }
-
-  el.resultArea.innerHTML = '<div class="details-empty">Result preview will appear when this run completes.</div>';
+	const data = await api(`${API}/runs?limit=30`);
+	state.runs = data.items || [];
+	updateHealth();
 }
 
 async function refreshAll() {
-  await refreshRuns();
-  await refreshSelectedRun();
+	await refreshRuns();
+	await fetchResults();
+	renderRuns();
 }
 
 function hasActiveRuns() {
-  return state.runs.some((run) => run.status === "queued" || run.status === "running");
+	return state.runs.some(
+		(r) => r.status === "queued" || r.status === "running",
+	);
 }
+
+/* ── Polling ── */
 
 let pollTimer = null;
-function schedulePolling() {
-  const nextDelayMs = hasActiveRuns() ? 4000 : 15000;
-  pollTimer = setTimeout(async () => {
-    try {
-      await refreshAll();
-    } catch {
-      el.healthPill.className = "pill";
-      el.healthPill.textContent = "API offline";
-    } finally {
-      schedulePolling();
-    }
-  }, nextDelayMs);
+function schedulePoll() {
+	const delay = hasActiveRuns() ? 3000 : 12000;
+	pollTimer = setTimeout(async () => {
+		try {
+			await refreshAll();
+		} catch {
+			el.healthPill.className = "health-pill";
+			el.healthPill.textContent = "API offline";
+		} finally {
+			schedulePoll();
+		}
+	}, delay);
 }
 
-el.form.addEventListener("submit", async (event) => {
-  event.preventDefault();
+/* ── Form submit ── */
 
-  const payload = {
-    url: document.getElementById("url").value.trim(),
-    whisper_model: document.getElementById("whisper_model").value,
-    llm_model: document.getElementById("llm_model").value.trim(),
-    max_clips: Number(document.getElementById("max_clips").value),
-    vertical: document.getElementById("vertical").checked,
-    add_captions: document.getElementById("add_captions").checked,
-  };
+el.form.addEventListener("submit", async (e) => {
+	e.preventDefault();
 
-  const clipWorkers = document.getElementById("clip_workers").value.trim();
-  if (clipWorkers) {
-    payload.clip_workers = Number(clipWorkers);
-  }
+	const payload = {
+		url: document.getElementById("url").value.trim(),
+		whisper_model: document.getElementById("whisper_model").value,
+		llm_model: document.getElementById("llm_model").value.trim(),
+		max_clips: Number(document.getElementById("max_clips").value),
+		vertical: document.getElementById("vertical").checked,
+		add_captions: document.getElementById("add_captions").checked,
+	};
 
-  el.submitBtn.disabled = true;
-  setFormStatus("Submitting run...", "muted");
+	const cw = document.getElementById("clip_workers").value.trim();
+	if (cw) payload.clip_workers = Number(cw);
 
-  try {
-    const run = await fetchJson(`${apiBase}/runs`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+	el.submitBtn.disabled = true;
+	setStatus("Submitting…", "");
 
-    state.selectedRunId = run.id;
-    state.resultCache.delete(run.id);
-    document.getElementById("url").value = "";
-    setFormStatus(`Queued run ${run.id}`, "success-text");
-    await refreshAll();
-    setActiveNavSection("section-runs");
-  } catch (error) {
-    setFormStatus(`Error: ${error.message}`, "error-text");
-  } finally {
-    el.submitBtn.disabled = false;
-  }
+	try {
+		const run = await api(`${API}/runs`, {
+			method: "POST",
+			body: JSON.stringify(payload),
+		});
+		state.resultCache.delete(run.id);
+		document.getElementById("url").value = "";
+		setStatus(`Run queued (${run.id.slice(0, 8)}…)`, "success-text");
+		await refreshAll();
+	} catch (err) {
+		setStatus(`Error: ${err.message}`, "error-text");
+	} finally {
+		el.submitBtn.disabled = false;
+	}
 });
 
-refreshAll().catch((error) => {
-  setFormStatus(`Startup error: ${error.message}`, "error-text");
-  el.healthPill.className = "pill";
-  el.healthPill.textContent = "API offline";
+/* ── Boot ── */
+
+refreshAll().catch((err) => {
+	setStatus(`Startup error: ${err.message}`, "error-text");
+	el.healthPill.className = "health-pill";
+	el.healthPill.textContent = "API offline";
 });
 
-if (pollTimer) {
-  clearTimeout(pollTimer);
-}
-schedulePolling();
-initSectionNavigation();
+if (pollTimer) clearTimeout(pollTimer);
+schedulePoll();

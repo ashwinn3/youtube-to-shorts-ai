@@ -3,6 +3,7 @@
 import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, List, Dict
 
@@ -51,9 +52,65 @@ def _env_float(name: str, default: float) -> float:
 # Filler words to remove by default
 DEFAULT_FILLER_WORDS = ["um", "uh", "ah", "hmm", "like"]
 FACE_SAMPLE_FPS = _env_float("BOK_FACE_SAMPLE_FPS", 4.0)
+FACE_DETECTION_MIN_CONFIDENCE = _env_float("BOK_FACE_DETECTION_MIN_CONFIDENCE", 0.5)
 TRACK_MATCH_DISTANCE_RATIO = 0.12
 TRACK_STALE_FRAME_TOLERANCE = 6
+TRACK_SIZE_TOLERANCE_RATIO = 0.65
+TRACK_MIN_VISIBILITY_RATIO = 0.25
+TRACK_DOMINANCE_SCORE_GAP = 0.18
 MOUTH_REGION_START_RATIO = 0.55
+FACE_CROP_PADDING_RATIO = _env_float("BOK_FACE_CROP_PADDING_RATIO", 0.35)
+FACE_KEYPOINT_INDEX = {
+    "right_eye": 0,
+    "left_eye": 1,
+    "nose_tip": 2,
+    "mouth_center": 3,
+}
+
+
+@dataclass
+class FaceCandidate:
+    """Face detection sample mapped into pixel coordinates."""
+
+    left: int
+    top: int
+    right: int
+    bottom: int
+    anchor_x: int
+    anchor_y: int
+    width: int
+    height: int
+    area: int
+    confidence: float
+    mouth_roi: Optional[object]
+
+
+@dataclass
+class FaceTrackSummary:
+    """Aggregate score inputs for a face track over one clip segment."""
+
+    center_x: int
+    face_left: int
+    face_right: int
+    motion: float
+    area: float
+    confidence: float
+    hits: int
+    visibility: float
+    stability: float
+    score: float = 0.0
+
+
+@dataclass
+class CropDecision:
+    """Chosen horizontal crop target for a time range."""
+
+    center_x: int
+    input_width: int
+    input_height: int
+    confidence: float = 0.0
+    dominant: bool = False
+    viable_track_count: int = 0
 
 
 class Clipper:
@@ -128,7 +185,11 @@ class Clipper:
         except Exception:
             base_options = python.BaseOptions(model_asset_path=str(model_path))
 
-        options = vision.FaceDetectorOptions(base_options=base_options)
+        options = vision.FaceDetectorOptions(
+            base_options=base_options,
+            running_mode=vision.RunningMode.VIDEO,
+            min_detection_confidence=FACE_DETECTION_MIN_CONFIDENCE,
+        )
         try:
             self._face_detector = vision.FaceDetector.create_from_options(options)
         except Exception as e:
@@ -140,18 +201,26 @@ class Clipper:
         return self._face_detector
 
     def _get_haar_face_detector(self):
-        """Fallback detector using OpenCV Haar cascade."""
+        """Fallback detector using OpenCV frontal and profile Haar cascades."""
         if cv2 is None:
             return None
         if self._haar_face_detector is not None:
             return self._haar_face_detector
 
-        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        cascade = cv2.CascadeClassifier(cascade_path)
-        if cascade.empty():
+        cascades = {}
+        cascade_names = {
+            "frontal": "haarcascade_frontalface_default.xml",
+            "profile": "haarcascade_profileface.xml",
+        }
+        for cascade_key, filename in cascade_names.items():
+            cascade = cv2.CascadeClassifier(cv2.data.haarcascades + filename)
+            if not cascade.empty():
+                cascades[cascade_key] = cascade
+
+        if not cascades:
             return None
 
-        self._haar_face_detector = cascade
+        self._haar_face_detector = cascades
         return self._haar_face_detector
 
     def _calculate_mouth_motion(self, previous_roi, current_roi) -> float:
@@ -167,150 +236,346 @@ class Clipper:
         diff = cv2.absdiff(previous_roi, current_roi)
         return float(np.mean(diff))
 
-    def _get_crop_center(
+    @staticmethod
+    def _extract_speech_words(transcript, start: float, end: float):
+        """Extract word timestamps from a transcript that overlap [start, end]."""
+        if not transcript:
+            return None
+        words = []
+        for seg in transcript.get('segments', []):
+            for w in seg.get('words', []):
+                if w['end'] >= start and w['start'] <= end:
+                    words.append(w)
+        return words if words else None
+
+    @staticmethod
+    def _is_speech_time(frame_time: float, speech_words) -> bool:
+        """Return True when a sampled frame overlaps active transcript speech."""
+        if not speech_words:
+            return True
+        return any(word["start"] <= frame_time <= word["end"] for word in speech_words)
+
+    @staticmethod
+    def _build_mouth_roi(gray_frame, x0: int, y0: int, x1: int, y1: int, mouth_point=None):
+        """Extract a compact mouth ROI for speech-motion scoring."""
+        if mouth_point is not None:
+            mouth_x, mouth_y = mouth_point
+            face_width = max(1, x1 - x0)
+            face_height = max(1, y1 - y0)
+            roi_half_width = max(8, int(face_width * 0.22))
+            roi_top = max(y0, mouth_y - int(face_height * 0.12))
+            roi_bottom = min(y1, mouth_y + int(face_height * 0.22))
+            roi_left = max(x0, mouth_x - roi_half_width)
+            roi_right = min(x1, mouth_x + roi_half_width)
+        else:
+            roi_top = y0 + int((y1 - y0) * MOUTH_REGION_START_RATIO)
+            roi_bottom = y1
+            roi_left = x0
+            roi_right = x1
+
+        if roi_bottom <= roi_top or roi_right <= roi_left:
+            return None
+
+        mouth_roi = gray_frame[roi_top:roi_bottom, roi_left:roi_right]
+        if mouth_roi.size == 0:
+            return None
+        return mouth_roi.copy()
+
+    def _build_face_candidate(
+        self,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        confidence: float,
+        gray_frame,
+        keypoints=None,
+    ) -> Optional[FaceCandidate]:
+        """Normalize one detector output into a face candidate."""
+        if x1 <= x0 or y1 <= y0:
+            return None
+
+        frame_height, frame_width = gray_frame.shape[:2]
+        pixel_keypoints = {}
+        for index, keypoint in enumerate(keypoints or []):
+            if keypoint.x is None or keypoint.y is None:
+                continue
+            px = int(round(keypoint.x * frame_width))
+            py = int(round(keypoint.y * frame_height))
+            pixel_keypoints[index] = (
+                max(0, min(frame_width - 1, px)),
+                max(0, min(frame_height - 1, py)),
+            )
+
+        anchor_candidates = [
+            pixel_keypoints[index][0]
+            for index in (
+                FACE_KEYPOINT_INDEX["right_eye"],
+                FACE_KEYPOINT_INDEX["left_eye"],
+                FACE_KEYPOINT_INDEX["nose_tip"],
+                FACE_KEYPOINT_INDEX["mouth_center"],
+            )
+            if index in pixel_keypoints
+        ]
+        anchor_y_candidates = [
+            pixel_keypoints[index][1]
+            for index in (
+                FACE_KEYPOINT_INDEX["right_eye"],
+                FACE_KEYPOINT_INDEX["left_eye"],
+                FACE_KEYPOINT_INDEX["nose_tip"],
+                FACE_KEYPOINT_INDEX["mouth_center"],
+            )
+            if index in pixel_keypoints
+        ]
+
+        anchor_x = int(round(float(np.median(anchor_candidates)))) if anchor_candidates else int((x0 + x1) / 2)
+        anchor_y = int(round(float(np.median(anchor_y_candidates)))) if anchor_y_candidates else int((y0 + y1) / 2)
+        mouth_point = pixel_keypoints.get(FACE_KEYPOINT_INDEX["mouth_center"])
+        mouth_roi = self._build_mouth_roi(gray_frame, x0, y0, x1, y1, mouth_point=mouth_point)
+
+        face_width = x1 - x0
+        face_height = y1 - y0
+        return FaceCandidate(
+            left=x0,
+            top=y0,
+            right=x1,
+            bottom=y1,
+            anchor_x=anchor_x,
+            anchor_y=anchor_y,
+            width=face_width,
+            height=face_height,
+            area=face_width * face_height,
+            confidence=confidence,
+            mouth_roi=mouth_roi,
+        )
+
+    @staticmethod
+    def _summarize_track(track: Dict, sample_count: int, crop_width: int) -> FaceTrackSummary:
+        """Collapse per-frame samples into a stable face track summary."""
+        centers = track["anchors"]
+        lefts = track["lefts"]
+        rights = track["rights"]
+
+        center_x = int(round(float(np.median(centers))))
+        if len(lefts) > 1:
+            face_left = int(round(float(np.percentile(lefts, 35))))
+            face_right = int(round(float(np.percentile(rights, 65))))
+        else:
+            face_left = lefts[0]
+            face_right = rights[0]
+
+        stability = 1.0
+        if len(centers) > 1:
+            spread = float(np.std(centers))
+            stability = max(0.0, 1.0 - (spread / max(crop_width * 0.25, 1.0)))
+
+        return FaceTrackSummary(
+            center_x=center_x,
+            face_left=face_left,
+            face_right=face_right,
+            motion=float(np.mean(track["motions"])) if track["motions"] else 0.0,
+            area=float(np.mean(track["areas"])) if track["areas"] else 0.0,
+            confidence=float(np.mean(track["confidences"])) if track["confidences"] else 0.0,
+            hits=track["hits"],
+            visibility=track["hits"] / max(1, sample_count),
+            stability=stability,
+        )
+
+    @staticmethod
+    def _compute_face_crop_center(
+        face_left: int,
+        face_right: int,
+        frame_width: int,
+        frame_height: int,
+        anchor_x: Optional[int] = None,
+    ) -> int:
+        """Translate one face box into a portrait crop center with safety padding."""
+        if frame_width <= 0 or frame_height <= 0:
+            return -1
+
+        crop_width = int(frame_height * 9 / 16)
+        if crop_width <= 0 or frame_width <= crop_width:
+            return frame_width // 2
+
+        face_left = max(0, min(face_left, frame_width - 1))
+        face_right = max(face_left + 1, min(face_right, frame_width))
+        face_width = max(1, face_right - face_left)
+        margin = max(24, int(face_width * FACE_CROP_PADDING_RATIO))
+        target_anchor = anchor_x if anchor_x is not None and anchor_x >= 0 else int(round((face_left + face_right) / 2))
+
+        crop_x = int(round(target_anchor - (crop_width / 2)))
+        crop_x = max(0, min(crop_x, frame_width - crop_width))
+
+        safe_left = max(0, face_left - margin)
+        safe_right = min(frame_width, face_right + margin)
+        if safe_left < crop_x:
+            crop_x = safe_left
+        if safe_right > crop_x + crop_width:
+            crop_x = safe_right - crop_width
+
+        crop_x = max(0, min(crop_x, frame_width - crop_width))
+        return crop_x + (crop_width // 2)
+
+    @staticmethod
+    def _fill_missing_centers(segment_centers: List[int]) -> List[int]:
+        """Fill undetected segment centers from nearby successful detections."""
+        if not segment_centers:
+            return segment_centers
+
+        filled = list(segment_centers)
+        last_valid = -1
+        for index, center in enumerate(filled):
+            if center != -1:
+                last_valid = center
+            elif last_valid != -1:
+                filled[index] = last_valid
+
+        next_valid = -1
+        for index in range(len(filled) - 1, -1, -1):
+            if filled[index] != -1:
+                next_valid = filled[index]
+            elif next_valid != -1:
+                filled[index] = next_valid
+
+        return filled
+
+    @staticmethod
+    def _candidate_iou(candidate_a: FaceCandidate, candidate_b: FaceCandidate) -> float:
+        """Calculate box overlap to drop duplicate face detections."""
+        x0 = max(candidate_a.left, candidate_b.left)
+        y0 = max(candidate_a.top, candidate_b.top)
+        x1 = min(candidate_a.right, candidate_b.right)
+        y1 = min(candidate_a.bottom, candidate_b.bottom)
+        if x1 <= x0 or y1 <= y0:
+            return 0.0
+
+        intersection = float((x1 - x0) * (y1 - y0))
+        area_a = float(candidate_a.area)
+        area_b = float(candidate_b.area)
+        denominator = area_a + area_b - intersection
+        if denominator <= 0:
+            return 0.0
+        return intersection / denominator
+
+    @classmethod
+    def _deduplicate_candidates(cls, candidates: List[FaceCandidate]) -> List[FaceCandidate]:
+        """Keep the best non-overlapping face candidates for one frame."""
+        deduped = []
+        for candidate in sorted(candidates, key=lambda item: (item.confidence, item.area), reverse=True):
+            if any(cls._candidate_iou(candidate, kept) >= 0.35 for kept in deduped):
+                continue
+            deduped.append(candidate)
+        return deduped
+
+    def _should_use_clip_level_crop(self, clip_decision: CropDecision, segment_count: int) -> bool:
+        """Use one crop for the full clip only when a single face clearly dominates."""
+        if self.smart_crop_mode == "clip":
+            return True
+        if self.smart_crop_mode == "segment":
+            return False
+        if clip_decision.center_x == -1:
+            return False
+        if segment_count <= 1:
+            return True
+        return clip_decision.dominant
+
+    def _get_crop_decision(
         self,
         video_path: Path,
         start: float,
         end: float,
         hint_center: int = -1,
-    ) -> tuple:
+        speech_words=None,
+    ) -> CropDecision:
         """
-        Determine crop X-center by selecting a single face track per segment.
-        The selected track is scored by speaking activity (mouth motion), visibility,
-        and continuity with the previous segment center.
+        Track faces over the range and return a face-safe crop target.
 
-        Returns a tuple of (center_x, input_width, input_height).
-        Returns (-1, -1, -1) if detection fails or dependencies missing.
+        The framing target is a face anchor, not just a raw X median. A track only
+        wins if it stays visible, looks face-like, and shows mouth motion while the
+        transcript indicates speech.
         """
         if cv2 is None or np is None:
             print("Warning: opencv/numpy not installed. Falling back to center crop.")
-            return (-1, -1, -1)
+            return CropDecision(center_x=-1, input_width=-1, input_height=-1)
 
         detector = self._get_face_detector() if mp is not None else None
         haar_detector = None
         if detector is None:
             haar_detector = self._get_haar_face_detector()
             if haar_detector is None:
-                return (-1, -1, -1)
+                return CropDecision(center_x=-1, input_width=-1, input_height=-1)
 
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
-            return (-1, -1, -1)
+            return CropDecision(center_x=-1, input_width=-1, input_height=-1)
 
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         fps = cap.get(cv2.CAP_PROP_FPS)
-
-        if width <= 0 or fps <= 0:
+        if width <= 0 or height <= 0 or fps <= 0:
             cap.release()
-            return (-1, -1, -1)
+            return CropDecision(center_x=-1, input_width=-1, input_height=-1)
 
         frame_interval = max(1, int(round(fps / FACE_SAMPLE_FPS)))
         start_frame = int(start * fps)
         end_frame = min(int(end * fps), int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
         if end_frame <= start_frame:
             cap.release()
-            return (-1, width, height)
+            return CropDecision(center_x=-1, input_width=width, input_height=height)
 
+        crop_width = int(height * 9 / 16)
         tracks: Dict[int, Dict] = {}
         next_track_id = 0
-        frame_index = 0
+        sample_index = 0
         match_distance = max(80, int(width * TRACK_MATCH_DISTANCE_RATIO))
 
-        def _build_candidate(x0, y0, x1, y1, confidence, gray_frame):
-            if x1 <= x0 or y1 <= y0:
-                return None
-
-            mouth_start = y0 + int((y1 - y0) * MOUTH_REGION_START_RATIO)
-            mouth_start = min(mouth_start, y1 - 1)
-            mouth_roi = gray_frame[mouth_start:y1, x0:x1]
-            return {
-                "center_x": int((x0 + x1) / 2),
-                "area": int((x1 - x0) * (y1 - y0)),
-                "mouth_roi": mouth_roi.copy(),
-                "confidence": confidence,
-            }
-
-        def _extract_candidates_task(detection_result, gray_frame):
-            candidates = []
-            detections = []
-            if detection_result is not None and detection_result.detections:
-                detections = detection_result.detections
-            for detection in detections:
-                bbox = detection.bounding_box
-                x0 = max(0, int(bbox.origin_x))
-                y0 = max(0, int(bbox.origin_y))
-                x1 = min(width, x0 + int(bbox.width))
-                y1 = min(height, y0 + int(bbox.height))
-                confidence = 0.0
-                if detection.categories:
-                    confidence = float(detection.categories[0].score)
-
-                candidate = _build_candidate(x0, y0, x1, y1, confidence, gray_frame)
-                if candidate is not None:
-                    candidates.append(candidate)
-            candidates.sort(key=lambda item: item["area"], reverse=True)
-            return candidates
-
-        def _extract_candidates_haar(faces, gray_frame):
-            candidates = []
-            for x0, y0, face_width, face_height in faces:
-                x1 = min(width, x0 + face_width)
-                y1 = min(height, y0 + face_height)
-                candidate = _build_candidate(x0, y0, x1, y1, 0.0, gray_frame)
-                if candidate is not None:
-                    candidates.append(candidate)
-            candidates.sort(key=lambda item: item["area"], reverse=True)
-            return candidates
-
-        def _create_track(current_frame_index):
+        def create_track(current_sample_index: int) -> int:
             nonlocal next_track_id
             track_id = next_track_id
             next_track_id += 1
             tracks[track_id] = {
-                "centers": [],
+                "anchors": [],
+                "lefts": [],
+                "rights": [],
                 "areas": [],
                 "motions": [],
                 "confidences": [],
-                "last_center": -1,
+                "last_anchor_x": -1,
+                "last_anchor_y": -1,
+                "last_width": 0,
                 "last_mouth_roi": None,
-                "last_seen_frame": current_frame_index,
+                "last_seen_sample": current_sample_index,
                 "hits": 0,
             }
             return track_id
 
-        def _assign_track(candidate, current_frame_index, used_track_ids):
+        def assign_track(candidate: FaceCandidate, current_sample_index: int, used_track_ids: set[int]) -> int:
             best_track_id = None
-            best_distance = float("inf")
+            best_cost = float("inf")
+
             for track_id, track in tracks.items():
                 if track_id in used_track_ids:
                     continue
-                if current_frame_index - track["last_seen_frame"] > TRACK_STALE_FRAME_TOLERANCE:
+                if current_sample_index - track["last_seen_sample"] > TRACK_STALE_FRAME_TOLERANCE:
                     continue
 
-                distance = abs(candidate["center_x"] - track["last_center"])
-                if distance <= match_distance and distance < best_distance:
-                    best_distance = distance
+                previous_width = max(track["last_width"], 1)
+                distance_limit = max(match_distance, int(previous_width * 1.35))
+                distance = abs(candidate.anchor_x - track["last_anchor_x"])
+                y_distance = abs(candidate.anchor_y - track["last_anchor_y"])
+                size_delta = abs(candidate.width - track["last_width"]) / max(previous_width, candidate.width, 1)
+                cost = (distance / max(distance_limit, 1)) + (0.35 * size_delta) + (0.15 * (y_distance / max(height, 1)))
+
+                if distance <= distance_limit and size_delta <= TRACK_SIZE_TOLERANCE_RATIO and cost < best_cost:
+                    best_cost = cost
                     best_track_id = track_id
 
             if best_track_id is None:
-                return _create_track(current_frame_index)
+                return create_track(current_sample_index)
             return best_track_id
 
-        def _score_track(track):
-            center = int(np.median(track["centers"]))
-            mean_motion = float(np.mean(track["motions"])) if track["motions"] else 0.0
-            mean_area = float(np.mean(track["areas"])) if track["areas"] else 0.0
-            mean_confidence = float(np.mean(track["confidences"])) if track["confidences"] else 0.0
-            return {
-                "center": center,
-                "motion": mean_motion,
-                "area": mean_area,
-                "confidence": mean_confidence,
-                "hits": track["hits"],
-            }
-
         current_frame = start_frame
+        sampled_frames = 0
         try:
             cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame)
             exhausted = False
@@ -324,40 +589,130 @@ class Clipper:
                 if detector is not None:
                     rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-                    detection_result = detector.detect(mp_image)
-                    candidates = _extract_candidates_task(detection_result, gray_frame)
+                    timestamp_ms = int(round((current_frame / fps) * 1000))
+                    detection_result = detector.detect_for_video(mp_image, timestamp_ms)
+                    detections = detection_result.detections if detection_result is not None and detection_result.detections else []
+                    candidates = []
+                    for detection in detections:
+                        bbox = detection.bounding_box
+                        x0 = max(0, int(bbox.origin_x))
+                        y0 = max(0, int(bbox.origin_y))
+                        x1 = min(width, x0 + int(bbox.width))
+                        y1 = min(height, y0 + int(bbox.height))
+                        confidence = 0.0
+                        if detection.categories:
+                            confidence = float(detection.categories[0].score)
+                        if confidence < FACE_DETECTION_MIN_CONFIDENCE:
+                            continue
+                        candidate = self._build_face_candidate(
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            confidence,
+                            gray_frame,
+                            keypoints=detection.keypoints,
+                        )
+                        if candidate is not None:
+                            candidates.append(candidate)
                 else:
-                    faces = haar_detector.detectMultiScale(
-                        gray_frame,
-                        scaleFactor=1.1,
-                        minNeighbors=4,
-                        minSize=(40, 40),
-                    )
-                    candidates = _extract_candidates_haar(faces, gray_frame)
+                    candidates = []
+                    frontal_detector = haar_detector.get("frontal")
+                    if frontal_detector is not None:
+                        frontal_faces = frontal_detector.detectMultiScale(
+                            gray_frame,
+                            scaleFactor=1.1,
+                            minNeighbors=4,
+                            minSize=(40, 40),
+                        )
+                        for x0, y0, face_width, face_height in frontal_faces:
+                            x1 = min(width, x0 + face_width)
+                            y1 = min(height, y0 + face_height)
+                            candidate = self._build_face_candidate(
+                                x0,
+                                y0,
+                                x1,
+                                y1,
+                                0.0,
+                                gray_frame,
+                            )
+                            if candidate is not None:
+                                candidates.append(candidate)
 
+                    profile_detector = haar_detector.get("profile")
+                    if profile_detector is not None:
+                        profile_faces = profile_detector.detectMultiScale(
+                            gray_frame,
+                            scaleFactor=1.1,
+                            minNeighbors=4,
+                            minSize=(40, 40),
+                        )
+                        for x0, y0, face_width, face_height in profile_faces:
+                            x1 = min(width, x0 + face_width)
+                            y1 = min(height, y0 + face_height)
+                            candidate = self._build_face_candidate(
+                                x0,
+                                y0,
+                                x1,
+                                y1,
+                                0.0,
+                                gray_frame,
+                            )
+                            if candidate is not None:
+                                candidates.append(candidate)
+
+                        flipped_frame = cv2.flip(gray_frame, 1)
+                        flipped_profile_faces = profile_detector.detectMultiScale(
+                            flipped_frame,
+                            scaleFactor=1.1,
+                            minNeighbors=4,
+                            minSize=(40, 40),
+                        )
+                        for x0, y0, face_width, face_height in flipped_profile_faces:
+                            original_x0 = max(0, width - x0 - face_width)
+                            x1 = min(width, original_x0 + face_width)
+                            y1 = min(height, y0 + face_height)
+                            candidate = self._build_face_candidate(
+                                original_x0,
+                                y0,
+                                x1,
+                                y1,
+                                0.0,
+                                gray_frame,
+                            )
+                            if candidate is not None:
+                                candidates.append(candidate)
+
+                candidates = self._deduplicate_candidates(candidates)
                 used_track_ids = set()
+                frame_time = current_frame / fps
                 for candidate in candidates:
-                    track_id = _assign_track(candidate, frame_index, used_track_ids)
+                    track_id = assign_track(candidate, sample_index, used_track_ids)
                     used_track_ids.add(track_id)
 
                     track = tracks[track_id]
                     previous_roi = None
-                    if track["last_seen_frame"] == frame_index - 1:
+                    if track["last_seen_sample"] == sample_index - 1:
                         previous_roi = track["last_mouth_roi"]
 
-                    motion = self._calculate_mouth_motion(previous_roi, candidate["mouth_roi"])
-                    if previous_roi is not None:
+                    if previous_roi is not None and self._is_speech_time(frame_time, speech_words):
+                        motion = self._calculate_mouth_motion(previous_roi, candidate.mouth_roi)
                         track["motions"].append(motion)
 
-                    track["centers"].append(candidate["center_x"])
-                    track["areas"].append(candidate["area"])
-                    track["confidences"].append(candidate["confidence"])
-                    track["last_center"] = candidate["center_x"]
-                    track["last_mouth_roi"] = candidate["mouth_roi"]
-                    track["last_seen_frame"] = frame_index
+                    track["anchors"].append(candidate.anchor_x)
+                    track["lefts"].append(candidate.left)
+                    track["rights"].append(candidate.right)
+                    track["areas"].append(candidate.area)
+                    track["confidences"].append(candidate.confidence)
+                    track["last_anchor_x"] = candidate.anchor_x
+                    track["last_anchor_y"] = candidate.anchor_y
+                    track["last_width"] = candidate.width
+                    track["last_mouth_roi"] = candidate.mouth_roi
+                    track["last_seen_sample"] = sample_index
                     track["hits"] += 1
 
-                frame_index += 1
+                sample_index += 1
+                sampled_frames += 1
 
                 frames_to_skip = frame_interval - 1
                 while frames_to_skip > 0 and current_frame + 1 < end_frame:
@@ -375,44 +730,96 @@ class Clipper:
             cap.release()
 
         if not tracks:
-            return (-1, width, height)
+            return CropDecision(center_x=-1, input_width=width, input_height=height)
 
-        track_summaries = [_score_track(track) for track in tracks.values() if track["hits"] > 0]
+        track_summaries = []
+        for track in tracks.values():
+            if track["hits"] <= 0:
+                continue
+            visibility = track["hits"] / max(sampled_frames, 1)
+            if sampled_frames > 3 and track["hits"] < 2 and visibility < TRACK_MIN_VISIBILITY_RATIO:
+                continue
+            track_summaries.append(self._summarize_track(track, sampled_frames, crop_width))
+
         if not track_summaries:
-            return (-1, width, height)
+            return CropDecision(center_x=-1, input_width=width, input_height=height)
 
-        max_motion = max(summary["motion"] for summary in track_summaries)
-        max_area = max(summary["area"] for summary in track_summaries)
-        max_confidence = max(summary["confidence"] for summary in track_summaries)
-        max_hits = max(summary["hits"] for summary in track_summaries)
+        max_motion = max(summary.motion for summary in track_summaries)
+        max_area = max(summary.area for summary in track_summaries)
+        max_confidence = max(summary.confidence for summary in track_summaries)
+        motion_enabled = max_motion > 0
 
-        best_summary = None
-        best_score = float("-inf")
         for summary in track_summaries:
-            motion_score = summary["motion"] / max_motion if max_motion > 0 else 0.0
-            visibility_score = summary["hits"] / max_hits if max_hits > 0 else 0.0
-            size_score = summary["area"] / max_area if max_area > 0 else 0.0
-            confidence_score = summary["confidence"] / max_confidence if max_confidence > 0 else 0.0
-
+            motion_score = summary.motion / max_motion if max_motion > 0 else 0.0
+            size_score = summary.area / max_area if max_area > 0 else 0.0
+            confidence_score = summary.confidence / max_confidence if max_confidence > 0 else 0.0
             score = (
-                (0.55 * motion_score)
-                + (0.2 * visibility_score)
-                + (0.15 * size_score)
-                + (0.1 * confidence_score)
+                ((0.30 if motion_enabled else 0.10) * motion_score)
+                + (0.30 * summary.visibility)
+                + (0.20 * size_score)
+                + (0.10 * confidence_score)
+                + (0.10 * summary.stability)
             )
 
             if hint_center >= 0:
-                continuity = max(0.0, 1.0 - abs(summary["center"] - hint_center) / (width * 0.5))
+                continuity = max(0.0, 1.0 - abs(summary.center_x - hint_center) / max(width * 0.5, 1))
                 score += 0.15 * continuity
 
-            if score > best_score:
-                best_score = score
-                best_summary = summary
+            summary.score = score
 
-        if best_summary is None:
-            return (-1, width, height)
+        ranked_tracks = sorted(track_summaries, key=lambda item: item.score, reverse=True)
+        best_summary = ranked_tracks[0]
+        second_score = ranked_tracks[1].score if len(ranked_tracks) > 1 else None
+        dominant = len(ranked_tracks) == 1 or (
+            second_score is not None
+            and best_summary.visibility >= 0.45
+            and (best_summary.score - second_score) >= TRACK_DOMINANCE_SCORE_GAP
+        )
+        center_x = self._compute_face_crop_center(
+            face_left=best_summary.face_left,
+            face_right=best_summary.face_right,
+            frame_width=width,
+            frame_height=height,
+            anchor_x=best_summary.center_x,
+        )
+        confidence = max(0.0, min(1.0, best_summary.score))
+        return CropDecision(
+            center_x=center_x,
+            input_width=width,
+            input_height=height,
+            confidence=confidence,
+            dominant=dominant,
+            viable_track_count=len(ranked_tracks),
+        )
 
-        return (best_summary["center"], width, height)
+    def _get_crop_center(
+        self,
+        video_path: Path,
+        start: float,
+        end: float,
+        hint_center: int = -1,
+        speech_words=None,
+    ) -> tuple:
+        """
+        Determine crop X-center by selecting a single face track per segment.
+        The selected track is scored by speaking activity (mouth motion), visibility,
+        and continuity with the previous segment center.
+
+        If speech_words is provided (list of dicts with 'start'/'end' keys),
+        mouth motion is only counted during active speech, making speaker
+        detection much more reliable in multi-person videos.
+
+        Returns a tuple of (center_x, input_width, input_height).
+        Returns (-1, -1, -1) if detection fails or dependencies missing.
+        """
+        decision = self._get_crop_decision(
+            video_path=video_path,
+            start=start,
+            end=end,
+            hint_center=hint_center,
+            speech_words=speech_words,
+        )
+        return (decision.center_x, decision.input_width, decision.input_height)
 
     def process_transcript_for_cuts(
         self,
@@ -564,26 +971,32 @@ class Clipper:
                 input_height = -1
 
                 if vertical:
-                    use_clip_level_crop = self.smart_crop_mode == "clip" or (
-                        self.smart_crop_mode == "hybrid" and len(segments) > 3
+                    clip_speech_words = self._extract_speech_words(transcript, start, end)
+                    clip_decision = self._get_crop_decision(
+                        video_path,
+                        start,
+                        end,
+                        speech_words=clip_speech_words,
                     )
+                    use_clip_level_crop = self._should_use_clip_level_crop(clip_decision, len(segments))
 
                     if use_clip_level_crop:
-                        center, input_width, input_height = self._get_crop_center(
-                            video_path,
-                            start,
-                            end,
-                        )
+                        center = clip_decision.center_x
+                        input_width = clip_decision.input_width
+                        input_height = clip_decision.input_height
                         segment_centers = [center] * len(segments)
                     else:
-                        # Segment-level crop tracking keeps better framing but is slower.
+                        # Segment-level crop tracking keeps the active speaker framed
+                        # when clips bounce between multiple faces.
                         last_valid_center = -1
                         for idx, (segment_start, segment_end) in enumerate(segments):
+                            seg_words = self._extract_speech_words(transcript, segment_start, segment_end)
                             center, w, h = self._get_crop_center(
                                 video_path,
                                 segment_start,
                                 segment_end,
                                 hint_center=last_valid_center,
+                                speech_words=seg_words,
                             )
                             if input_width == -1:
                                 input_width, input_height = w, h
@@ -591,8 +1004,8 @@ class Clipper:
                             if center != -1:
                                 last_valid_center = center
                                 segment_centers[idx] = center
-                            elif last_valid_center != -1:
-                                segment_centers[idx] = last_valid_center
+
+                        segment_centers = self._fill_missing_centers(segment_centers)
 
                 try:
                     temp_jumpcut = self.output_dir / f"temp_jc_{safe_name}.mp4"
@@ -622,7 +1035,8 @@ class Clipper:
         ]
 
         if vertical:
-            target_x, input_width, input_height = self._get_crop_center(video_path, start, start + duration)
+            speech_words = self._extract_speech_words(transcript, start, start + duration) if transcript else None
+            target_x, input_width, input_height = self._get_crop_center(video_path, start, start + duration, speech_words=speech_words)
             if input_height > 0:
                 crop_width = int(input_height * 9 / 16)
                 

@@ -1,14 +1,18 @@
 {
-  "name": "bok-ui",
-  "private": true,
-  "version": "0.1.0",
-  "type": "module",
-  "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
-  },
-  "devDependencies": {
-    "vite": "^6.1.0"
-  }
+	"name": "bok-ui",
+	"private": true,
+	"version": "0.1.0",
+	"type": "module",
+	"scripts": {
+		"dev": "vite",
+		"build": "vite build",
+		"preview": "vite preview",
+		"test": "npm run build",
+		"lint": "npx --yes @biomejs/biome lint app.js index.html styles.css vite.config.js package.json README.md",
+		"format": "npx --yes @biomejs/biome format --write app.js index.html styles.css vite.config.js package.json README.md",
+		"format:check": "npx --yes @biomejs/biome check --formatter-enabled=true --linter-enabled=false --assist-enabled=false app.js index.html styles.css vite.config.js package.json README.md"
+	},
+	"devDependencies": {
+		"vite": "^6.1.0"
+	}
 }
