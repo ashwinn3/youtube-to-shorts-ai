@@ -1,5 +1,5 @@
 /* =========================================================
-   ClipForge — Main Application Logic
+   YouTube to Shorts AI — Main Application Logic
    ========================================================= */
 
 const API = "/api/v1";
@@ -8,6 +8,7 @@ const state = {
 	runs: [],
 	resultCache: new Map(), // run_id → result
 	expandedRuns: new Set(), // run_id set
+	regeneratingRuns: new Set(), // run_id set
 	lastSnapshot: "", // fingerprint to skip no-op rerenders
 };
 
@@ -91,6 +92,7 @@ function setStatus(msg, tone = "") {
 async function api(url, opts = {}) {
 	const r = await fetch(url, {
 		headers: { "Content-Type": "application/json" },
+		credentials: "same-origin",
 		...opts,
 	});
 	if (!r.ok) {
@@ -114,7 +116,7 @@ function updateHealth() {
 		el.healthPill.textContent = `${q} queued · ${running} running`;
 	} else {
 		el.healthPill.className = "health-pill idle";
-		el.healthPill.textContent = "Idle";
+		el.healthPill.textContent = "Your queue is idle";
 	}
 }
 
@@ -186,7 +188,7 @@ function renderRuns(force = false) {
 	state.lastSnapshot = snapshot;
 
 	if (!state.runs.length) {
-		el.runsList.innerHTML = `<div class="runs-empty">No runs yet. Paste a URL above to get started!</div>`;
+		el.runsList.innerHTML = `<div class="runs-empty">No runs in this browser yet. Paste a URL above to process your first video.</div>`;
 		return;
 	}
 
@@ -196,6 +198,11 @@ function renderRuns(force = false) {
 function attachCardListeners(container) {
 	container.querySelectorAll("[data-expand-btn]").forEach((btn) => {
 		btn.addEventListener("click", () => toggleExpand(btn.dataset.expandBtn));
+	});
+	container.querySelectorAll("[data-regenerate-btn]").forEach((btn) => {
+		btn.addEventListener("click", () =>
+			regenerateRun(btn.dataset.regenerateBtn),
+		);
 	});
 	container
 		.querySelectorAll(".run-card-header[data-card-id]")
@@ -239,11 +246,16 @@ function reconcileCards() {
 			const activeVideo = existing.querySelector("video");
 			const videoIsActive =
 				activeVideo && (!activeVideo.paused || activeVideo.currentTime > 0.5);
+			const currentStatus = existing.dataset.runStatus;
 
 			if (videoIsActive) {
-				// Leave the card completely untouched to preserve video playback
-				prevNode = existing;
-				continue;
+				if (currentStatus !== run.status) {
+					// Allow status transitions to replace stale completed cards, even mid-playback.
+				} else {
+					// Leave the card completely untouched to preserve video playback.
+					prevNode = existing;
+					continue;
+				}
 			}
 
 			// Compare HTML — only swap if content changed
@@ -308,25 +320,29 @@ function buildRunCard(run) {
 
 	// Thumbnail strip for completed runs with results
 	let thumbHtml = "";
-	if (result && Array.isArray(result.clips) && result.clips.length > 0) {
-		const clips = result.clips;
-		const thumbItems = clips
+	const previewClips = Array.isArray(run.clip_previews)
+		? run.clip_previews
+		: [];
+	if (previewClips.length > 0) {
+		const clipCount =
+			Number(run.successful_clips ?? run.clip_count ?? previewClips.length) ||
+			previewClips.length;
+		const thumbItems = previewClips
 			.map((clip) => {
-				const src = clip.media_url ? esc(clip.media_url) : "";
+				const src = clip.thumbnail_url ? esc(clip.thumbnail_url) : "";
 				if (!src) return "";
-				return `<div class="thumb-item"><video preload="metadata" src="${src}#t=0.5" muted tabindex="-1"></video></div>`;
+				return `<div class="thumb-item"><img loading="lazy" decoding="async" src="${src}" alt=""></div>`;
 			})
-			.filter(Boolean)
 			.join("");
 
 		if (thumbItems) {
 			thumbHtml = `
-        <div class="clip-count-label">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="17" x2="22" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/></svg>
-          ${clips.length} clip${clips.length !== 1 ? "s" : ""} generated
-        </div>
-        <div class="thumb-strip">${thumbItems}</div>
-      `;
+	        <div class="clip-count-label">
+	          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="17" x2="22" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/></svg>
+	          ${clipCount} clip${clipCount !== 1 ? "s" : ""} generated
+	        </div>
+	        <div class="thumb-strip">${thumbItems}</div>
+	      `;
 		}
 	}
 
@@ -339,14 +355,28 @@ function buildRunCard(run) {
 
 	// Expand button (for completed / failed runs)
 	const canExpand = run.status === "completed" || run.status === "failed";
-	let expandBtnHtml = "";
-	if (canExpand) {
-		expandBtnHtml = `
-      <button class="expand-toggle ${isExpanded ? "open" : ""}" data-expand-btn="${run.id}">
+	const canRegenerate = Boolean(run.can_regenerate);
+	const isRegenerating = state.regeneratingRuns.has(run.id);
+	let footerActionsHtml = "";
+	if (canExpand || canRegenerate) {
+		const actions = [];
+		if (canRegenerate) {
+			actions.push(`
+      <button class="run-card-action regenerate-action" data-regenerate-btn="${run.id}" ${isRegenerating ? "disabled" : ""}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15.55-6.36L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15.55 6.36L3 16"/></svg>
+        ${isRegenerating ? "Queueing…" : "Regenerate clips"}
+      </button>
+    `);
+		}
+		if (canExpand) {
+			actions.push(`
+      <button class="run-card-action expand-toggle ${isExpanded ? "open" : ""}" data-expand-btn="${run.id}">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
         ${isExpanded ? "Hide details" : "Show details"}
       </button>
-    `;
+    `);
+		}
+		footerActionsHtml = `<div class="run-card-actions">${actions.join("")}</div>`;
 	}
 
 	// Detail body (expanded)
@@ -356,7 +386,7 @@ function buildRunCard(run) {
 	}
 
 	return `
-    <article class="run-card" data-run-id="${run.id}">
+    <article class="run-card" data-run-id="${run.id}" data-run-status="${esc(run.status)}">
       <div class="run-card-header" data-card-id="${canExpand ? run.id : ""}">
         <div class="run-top-row">
           <span class="run-title">${esc(truncUrl(run.url, 80))}</span>
@@ -367,7 +397,7 @@ function buildRunCard(run) {
         ${errorHtml}
         ${thumbHtml}
       </div>
-      ${expandBtnHtml}
+      ${footerActionsHtml}
       ${detailBody}
     </article>
   `;
@@ -438,8 +468,9 @@ function buildResultSection(result) {
 		.map((clip) => {
 			const tags = Array.isArray(clip.tags) ? clip.tags.filter(Boolean) : [];
 			const mediaUrl = clip.media_url ? esc(clip.media_url) : "";
+			const thumbnailUrl = clip.thumbnail_url ? esc(clip.thumbnail_url) : "";
 			const videoTag = mediaUrl
-				? `<video controls preload="metadata" src="${mediaUrl}"></video>`
+				? `<video controls preload="none" ${thumbnailUrl ? `poster="${thumbnailUrl}" ` : ""}src="${mediaUrl}"></video>`
 				: `<div class="runs-empty">No video</div>`;
 			const errorTag = clip.error
 				? `<div class="error-block">${esc(clip.error)}</div>`
@@ -510,37 +541,47 @@ async function toggleExpand(runId) {
 	renderRuns(true); // force render after expand toggle
 }
 
-/* ── Data fetching ── */
+async function regenerateRun(runId) {
+	if (!runId || state.regeneratingRuns.has(runId)) return;
 
-async function fetchResults() {
-	// Pre-fetch results for completed runs to show thumbnails
-	const completedRuns = state.runs.filter(
-		(r) =>
-			r.status === "completed" &&
-			r.result_available &&
-			!state.resultCache.has(r.id),
-	);
-	await Promise.allSettled(
-		completedRuns.map(async (run) => {
-			try {
-				const result = await api(`${API}/runs/${run.id}/result`);
-				state.resultCache.set(run.id, result);
-			} catch {
-				/* ignore */
-			}
-		}),
-	);
+	state.regeneratingRuns.add(runId);
+	renderRuns(true);
+
+	try {
+		const run = await api(`${API}/runs/${runId}/regenerate`, {
+			method: "POST",
+		});
+		state.resultCache.delete(runId);
+		state.expandedRuns.delete(runId);
+		state.runs = state.runs.map((item) => (item.id === run.id ? run : item));
+		updateHealth();
+		renderRuns(true);
+		setStatus(`Run re-queued (${run.id.slice(0, 8)}…)`, "success-text");
+		await refreshAll();
+	} catch (err) {
+		setStatus(`Error: ${err.message}`, "error-text");
+	} finally {
+		state.regeneratingRuns.delete(runId);
+		renderRuns(true);
+	}
 }
+
+/* ── Data fetching ── */
 
 async function refreshRuns() {
 	const data = await api(`${API}/runs?limit=30`);
 	state.runs = data.items || [];
+	for (const runId of [...state.resultCache.keys()]) {
+		const run = state.runs.find((item) => item.id === runId);
+		if (!run || run.status !== "completed" || !run.result_available) {
+			state.resultCache.delete(runId);
+		}
+	}
 	updateHealth();
 }
 
 async function refreshAll() {
 	await refreshRuns();
-	await fetchResults();
 	renderRuns();
 }
 

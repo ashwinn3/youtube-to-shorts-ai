@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-BoK - Bump of Knowledge: Viral Clip Generator
+YouTube to Shorts AI
 
-Main entry point for the pipeline.
+Main entry point for the clip generation pipeline.
 """
 
 import argparse
@@ -12,17 +12,19 @@ from pathlib import Path
 from datetime import datetime
 from typing import Callable, Optional
 
+from app_config import DEFAULT_ALPHA_MODEL, DOWNLOADS_DIR, OUTPUT_DIR, PROJECT_NAME
 from src.downloader import Downloader
 from src.transcriber import Transcriber
 from src.alpha_finder import AlphaFinder
 from src.clipper import Clipper
+from src.thumbnails import ensure_thumbnail
 from src.utils import ensure_dir, save_json, sanitize_filename
 
 
 def create_summary(video_info: dict, transcript: dict, clips_result: dict, extracted_clips: list) -> str:
     """Generate a markdown summary of the processing."""
     lines = [
-        f"# BoK Processing Summary",
+        f"# {PROJECT_NAME} Processing Summary",
         f"",
         f"**Generated**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"",
@@ -66,16 +68,42 @@ def create_summary(video_info: dict, transcript: dict, clips_result: dict, extra
     return "\n".join(lines)
 
 
+def _resolve_source_video(
+    source_video_path: str | None,
+    source_video_info: dict | None,
+) -> dict | None:
+    """Reuse a previously downloaded source video when it is still available locally."""
+    candidate_path = source_video_path or (source_video_info or {}).get("path")
+    if not candidate_path:
+        return None
+
+    path = Path(candidate_path).expanduser()
+    if not path.exists() or not path.is_file():
+        return None
+
+    video_info = dict(source_video_info or {})
+    video_info["path"] = str(path.resolve())
+    video_info.setdefault("title", path.stem)
+    video_info.setdefault("duration", 0)
+    video_info.setdefault("description", "")
+    video_info.setdefault("channel", "")
+    video_info.setdefault("upload_date", "")
+    return video_info
+
+
 def process_video(
     url: str,
-    output_dir: str = "./output",
-    downloads_dir: str = "./downloads",
+    output_dir: str = str(OUTPUT_DIR),
+    downloads_dir: str = str(DOWNLOADS_DIR),
     whisper_model: str = "base",
-    llm_model: str = "gpt-4o",
+    llm_model: str = DEFAULT_ALPHA_MODEL,
     vertical: bool = True,
     max_clips: int = 5,
     add_captions: bool = True,
     clip_workers: int | None = None,
+    workspace_name: str | None = None,
+    source_video_path: str | None = None,
+    source_video_info: dict | None = None,
     progress_callback: Optional[Callable[[str, int, str], None]] = None,
 ) -> dict:
     """
@@ -90,12 +118,15 @@ def process_video(
         vertical: Crop clips to vertical format
         max_clips: Maximum clips to extract
         clip_workers: Optional worker count for parallel clip extraction
+        workspace_name: Optional output workspace name; defaults to the video title
+        source_video_path: Optional previously downloaded source video path
+        source_video_info: Optional metadata for the reused source video
 
     Returns:
         dict with all processing results
     """
     print("=" * 60)
-    print("BoK - Bump of Knowledge: Viral Clip Generator")
+    print(PROJECT_NAME)
     print("=" * 60)
 
     def emit_progress(step: str, progress: int, message: str) -> None:
@@ -105,18 +136,27 @@ def process_video(
     emit_progress("starting", 1, "Initializing run")
 
     # Step 1: Download
-    emit_progress("download", 5, "Downloading source video")
-    print("\n📥 Step 1: Downloading video...")
-    downloader = Downloader(downloads_dir)
-    video_info = downloader.download(url)
-    print(f"   Downloaded: {video_info['title']}")
-    emit_progress("download", 20, f"Downloaded: {video_info['title']}")
+    reused_video = _resolve_source_video(source_video_path, source_video_info)
+    if reused_video:
+        emit_progress("download", 5, "Reusing downloaded source video")
+        print("\n📥 Step 1: Reusing downloaded video...")
+        video_info = reused_video
+        print(f"   Reused: {video_info['title']}")
+        emit_progress("download", 20, f"Reused: {video_info['title']}")
+    else:
+        emit_progress("download", 5, "Downloading source video")
+        print("\n📥 Step 1: Downloading video...")
+        downloader = Downloader(downloads_dir)
+        video_info = downloader.download(url)
+        print(f"   Downloaded: {video_info['title']}")
+        emit_progress("download", 20, f"Downloaded: {video_info['title']}")
 
     # Step 2: Prepare Output Directory
     emit_progress("prepare", 25, "Preparing workspace")
     print("\n📁 Step 2: Preparing workspace...")
     video_name = sanitize_filename(video_info['title'])
-    output_video_dir = Path(output_dir) / video_name
+    workspace_dir_name = sanitize_filename(workspace_name) if workspace_name else video_name
+    output_video_dir = Path(output_dir) / workspace_dir_name
     ensure_dir(output_video_dir)
     transcript_path = output_video_dir / "transcript.json"
 
@@ -150,7 +190,7 @@ def process_video(
     extracted_clips = clipper.extract_clips_from_analysis(
         video_path=video_info['path'],
         clips_data=clips_result,
-        video_name=video_name,
+        video_name=workspace_dir_name,
         vertical=vertical,
         transcript=transcript,
         add_captions=add_captions,
@@ -158,6 +198,11 @@ def process_video(
     )
     successful_clips = len([c for c in extracted_clips if 'error' not in c])
     emit_progress("extract", 95, f"Extracted {successful_clips} clips")
+
+    for clip in extracted_clips:
+        output_path = clip.get("output_path")
+        if output_path and "error" not in clip:
+            ensure_thumbnail(output_path)
 
     # Step 6: Generate Summary
     emit_progress("finalize", 98, "Writing manifest and summary")
@@ -195,7 +240,7 @@ def process_video(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="BoK - Bump of Knowledge: Extract viral clips from videos",
+        description="YouTube to Shorts AI: extract short-form clips from long-form YouTube videos",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -218,14 +263,14 @@ Examples:
     parser.add_argument(
         "--output",
         "-o",
-        default="./output",
-        help="Output directory (default: ./output)",
+        default=str(OUTPUT_DIR),
+        help=f"Output directory (default: {OUTPUT_DIR})",
     )
     parser.add_argument(
         "--downloads",
         "-d",
-        default="./downloads",
-        help="Downloads directory (default: ./downloads)",
+        default=str(DOWNLOADS_DIR),
+        help=f"Downloads directory (default: {DOWNLOADS_DIR})",
     )
     parser.add_argument(
         "--whisper-model",
@@ -237,8 +282,8 @@ Examples:
     parser.add_argument(
         "--llm-model",
         "-l",
-        default="gpt-5.2",
-        help="OpenAI model for analysis (default: gpt-5.2)",
+        default=DEFAULT_ALPHA_MODEL,
+        help=f"OpenAI model for analysis (default: {DEFAULT_ALPHA_MODEL})",
     )
     parser.add_argument(
         "--max-clips",

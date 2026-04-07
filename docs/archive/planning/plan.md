@@ -1,4 +1,4 @@
-# Bump of Knowledge (BoK) - Viral Clip Generator
+# YouTube to Shorts AI - Viral Clip Generator
 
 > **Goal**: Automatically find and extract the most viral-worthy 1-minute clips from podcasts and interviews, ready for TikTok/Reels.
 

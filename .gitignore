@@ -1,36 +1,42 @@
-# Dependencies
+# Python
 venv/
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
 .Python
 *.egg-info/
+.pytest_cache/
+.ruff_cache/
 
 # Environment
 .env
 .local.env
 
-# Downloads and outputs (large files)
+# Runtime data and generated media
+data/
 downloads/
 output/
+tmp_test_output/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 
-# IDE
+# Local model caches
+*.pt
+models/
+face_landmarker.task
+
+# Node
+node_modules/
+ui/node_modules/
+ui/dist/
+
+# IDE / OS
 .vscode/
 .idea/
 *.swp
 *.swo
 .DS_Store
 
-# Whisper models (cached)
-*.pt
-models/
-
 # Temporary files
 *.tmp
 *.log
-
-# Local web app artifacts
-data/
-node_modules/
-ui/node_modules/
-ui/dist/

@@ -1,1 +1,1 @@
-"""Web server package for BoK local app."""
+"""Web server package for the local YouTube to Shorts AI app."""

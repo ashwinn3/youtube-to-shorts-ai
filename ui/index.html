@@ -3,8 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ClipForge — YouTube to Shorts</title>
-    <meta name="description" content="Turn any YouTube video into viral short-form clips with AI." />
+    <title>YouTube to Shorts AI</title>
+    <meta
+      name="description"
+      content="Turn long-form YouTube videos into AI-selected, captioned short-form clips with GPT-5.4 and Whisper."
+    />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -19,7 +22,7 @@
       <div class="top-bar-inner">
         <div class="logo">
           <svg class="logo-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
-          <span class="logo-text">ClipForge</span>
+          <span class="logo-text">YouTube to Shorts AI</span>
         </div>
         <span id="health-pill" class="health-pill">Checking…</span>
       </div>
@@ -30,7 +33,8 @@
       <section id="section-new-run" class="section-card new-run-section">
         <div class="section-header">
           <h2>New Run</h2>
-          <p class="section-sub">Paste a YouTube URL and turn it into viral short-form clips.</p>
+          <p class="section-sub">Paste a YouTube URL and generate AI-selected, captioned short-form clips with GPT-5.4, Whisper, and smart reframing.</p>
+          <p class="section-sub">Your run history stays tied to this browser. Opening the app on another device or browser starts a separate workspace.</p>
         </div>
 
         <form id="run-form" class="run-form">
@@ -41,7 +45,7 @@
             </div>
             <button type="submit" id="submit-btn" class="btn-primary">
               <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-              Create Shorts
+              Generate AI Shorts
             </button>
           </div>
 
@@ -60,10 +64,11 @@
                   <option value="medium">medium</option>
                   <option value="large">large</option>
                 </select>
+                <span class="field-note">Larger Whisper models are slower and use more memory, but all options are available for local runs.</span>
               </label>
               <label>
                 <span class="field-label">LLM model</span>
-                <input id="llm_model" name="llm_model" type="text" value="gpt-5.2" />
+                <input id="llm_model" name="llm_model" type="text" value="gpt-5.4" />
               </label>
               <label>
                 <span class="field-label">Max clips</span>
@@ -84,10 +89,10 @@
         <div id="form-status" class="form-status">Ready to go.</div>
       </section>
 
-      <!-- ───── Section 2: Past Runs ───── -->
+      <!-- ───── Section 2: Your Runs ───── -->
       <section id="section-past-runs" class="section-card past-runs-section">
         <div class="section-header">
-          <h2>Past Runs</h2>
+          <h2>Your Runs</h2>
         </div>
         <div id="runs-list" class="runs-list"></div>
       </section>

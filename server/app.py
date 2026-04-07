@@ -1,27 +1,42 @@
-"""FastAPI application for local BoK runs and UI."""
+"""FastAPI application for local YouTube to Shorts AI runs and UI."""
 
 from __future__ import annotations
 
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote
+from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from .config import DB_PATH, OUTPUT_DIR, PROJECT_ROOT, UI_DIR, WHISPER_MODELS
-from .db import RunStore
+from src.thumbnails import ensure_thumbnail, resolve_output_path
+
+from .config import (
+    DB_PATH,
+    DEFAULT_ALPHA_MODEL,
+    OUTPUT_DIR,
+    PROJECT_ROOT,
+    UI_DIR,
+    WHISPER_MODELS,
+)
+from .db import LEGACY_VIEWER_ID, RunStore
+from .run_artifacts import clear_regenerable_outputs
 from .worker import RunWorker
+
+VIEWER_COOKIE_NAME = "ytsai_viewer"
+VIEWER_COOKIE_MAX_AGE = 60 * 60 * 24 * 365
+VIEWER_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 
 
 class CreateRunRequest(BaseModel):
     url: str = Field(..., min_length=8)
     whisper_model: str = Field(default="base")
-    llm_model: str = Field(default="gpt-5.2")
+    llm_model: str = Field(default=DEFAULT_ALPHA_MODEL)
     max_clips: int = Field(default=5, ge=1, le=10)
     vertical: bool = True
     add_captions: bool = True
@@ -39,6 +54,7 @@ class CreateRunRequest(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     store = RunStore(DB_PATH)
+    store.requeue_running_runs()
     worker = RunWorker(store)
     worker.start()
 
@@ -50,7 +66,7 @@ async def lifespan(app: FastAPI):
     worker.join(timeout=5)
 
 
-app = FastAPI(title="BoK Local API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="YouTube to Shorts AI Local API", version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -62,8 +78,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-if OUTPUT_DIR.exists():
-    app.mount("/media", StaticFiles(directory=str(OUTPUT_DIR)), name="media")
 if UI_DIR.exists():
     app.mount("/ui", StaticFiles(directory=str(UI_DIR), html=True), name="ui")
 
@@ -72,24 +86,33 @@ def _store() -> RunStore:
     return app.state.store
 
 
-def _to_media_url(file_path: Optional[str]) -> Optional[str]:
-    if not file_path:
-        return None
+def _viewer_id_for_request(request: Request, response: Response | None = None) -> str:
+    viewer_id = _current_viewer_id(request, response)
+    _store().maybe_claim_legacy_runs(viewer_id)
+    return viewer_id
 
-    path = Path(file_path)
-    if path.is_absolute():
-        try:
-            rel_path = path.relative_to(OUTPUT_DIR)
-        except ValueError:
-            return None
-    else:
-        parts = path.parts
-        if parts and parts[0] == "output":
-            rel_path = Path(*parts[1:])
-        else:
-            rel_path = path
 
-    return f"/media/{quote(rel_path.as_posix())}"
+def _issue_viewer_cookie(response: Response, viewer_id: str) -> None:
+    response.set_cookie(
+        VIEWER_COOKIE_NAME,
+        viewer_id,
+        max_age=VIEWER_COOKIE_MAX_AGE,
+        expires=VIEWER_COOKIE_MAX_AGE,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+
+
+def _current_viewer_id(request: Request, response: Response | None = None) -> str:
+    viewer_id = request.cookies.get(VIEWER_COOKIE_NAME, "")
+    if viewer_id != LEGACY_VIEWER_ID and VIEWER_ID_PATTERN.fullmatch(viewer_id):
+        return viewer_id
+
+    viewer_id = uuid4().hex
+    if response is not None:
+        _issue_viewer_cookie(response, viewer_id)
+    return viewer_id
 
 
 def _project_relative(path: Optional[str]) -> Optional[str]:
@@ -104,13 +127,31 @@ def _project_relative(path: Optional[str]) -> Optional[str]:
     return str(path_obj)
 
 
-def _decorate_result(result: dict) -> dict:
+def _media_url(run_id: str, clip_number: int) -> str:
+    return f"/api/v1/runs/{run_id}/media/{clip_number}"
+
+
+def _thumbnail_url(run_id: str, clip_number: int) -> str:
+    return f"/api/v1/runs/{run_id}/thumbnail/{clip_number}"
+
+
+def _decorate_clip(run_id: str, clip: dict) -> dict:
+    clip_copy = dict(clip)
+    clip_number = clip_copy.get("clip_number")
+    if clip_copy.get("output_path") and clip_number is not None:
+        clip_copy["media_url"] = _media_url(run_id, int(clip_number))
+        clip_copy["thumbnail_url"] = _thumbnail_url(run_id, int(clip_number))
+    else:
+        clip_copy["media_url"] = None
+        clip_copy["thumbnail_url"] = None
+    return clip_copy
+
+
+def _decorate_result(run_id: str, result: dict) -> dict:
     decorated = dict(result)
     clips = []
     for clip in decorated.get("clips", []):
-        clip_copy = dict(clip)
-        clip_copy["media_url"] = _to_media_url(clip_copy.get("output_path"))
-        clips.append(clip_copy)
+        clips.append(_decorate_clip(run_id, clip))
 
     decorated["clips"] = clips
 
@@ -119,12 +160,37 @@ def _decorate_result(result: dict) -> dict:
     artifacts["manifest_path"] = _project_relative(artifacts.get("manifest_path"))
     artifacts["summary_path"] = _project_relative(artifacts.get("summary_path"))
     artifacts["transcript_path"] = _project_relative(artifacts.get("transcript_path"))
+    artifacts["source_video_path"] = _project_relative(artifacts.get("source_video_path"))
     decorated["artifacts"] = artifacts
 
     return decorated
 
 
+def _clip_previews(run_id: str, result: Optional[dict], limit: int = 8) -> list[dict]:
+    previews = []
+    for clip in (result or {}).get("clips", []):
+        decorated = _decorate_clip(run_id, clip)
+        thumbnail_url = decorated.get("thumbnail_url")
+        if not thumbnail_url:
+            continue
+        previews.append(
+            {
+                "clip_number": decorated.get("clip_number"),
+                "thumbnail_url": thumbnail_url,
+            }
+        )
+        if len(previews) >= limit:
+            break
+    return previews
+
+
 def _run_response(run: dict) -> dict:
+    result = run.get("result") or {}
+    clips = result.get("clips", []) if isinstance(result, dict) else []
+    successful_clips = result.get("successful_clips")
+    if successful_clips is None:
+        successful_clips = len([clip for clip in clips if "error" not in clip])
+
     return {
         "id": run["id"],
         "url": run["url"],
@@ -140,15 +206,45 @@ def _run_response(run: dict) -> dict:
         "finished_at": run["finished_at"],
         "output_dir": _project_relative(run.get("output_dir")),
         "result_available": run.get("result") is not None,
+        "can_regenerate": run["status"] in {"completed", "failed", "canceled"},
+        "clip_count": result.get("clip_count", len(clips)) if isinstance(result, dict) else 0,
+        "successful_clips": successful_clips,
+        "clip_previews": _clip_previews(run["id"], result),
     }
 
 
+def _owned_run_or_404(run_id: str, viewer_id: str) -> dict:
+    run = _store().get_run(run_id, viewer_id=viewer_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run
+
+
+def _clip_output_path_or_404(run: dict, clip_number: int) -> Path:
+    result = run.get("result") or {}
+    for clip in result.get("clips", []):
+        try:
+            current_clip_number = int(clip.get("clip_number", -1))
+        except (TypeError, ValueError):
+            continue
+        if current_clip_number != clip_number:
+            continue
+        media_path = resolve_output_path(clip.get("output_path"), OUTPUT_DIR)
+        if media_path is None or not media_path.exists() or not media_path.is_file():
+            break
+        return media_path
+
+    raise HTTPException(status_code=404, detail="Media file not found")
+
+
 @app.get("/")
-def index() -> FileResponse:
+def index(request: Request) -> FileResponse:
     index_path = UI_DIR / "index.html"
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="UI not found")
-    return FileResponse(index_path)
+    response = FileResponse(index_path)
+    _current_viewer_id(request, response)
+    return response
 
 
 @app.get("/styles.css")
@@ -168,19 +264,55 @@ def app_js() -> FileResponse:
 
 
 @app.get("/api/v1/health")
-def health() -> dict:
+def health(request: Request, response: Response) -> dict:
+    viewer_id = _viewer_id_for_request(request, response)
+    return {
+        "ok": True,
+        "queue": _store().status_counts(viewer_id=viewer_id),
+    }
+
+
+@app.get("/api/v1/healthz")
+def healthz() -> dict:
     return {
         "ok": True,
         "queue": _store().status_counts(),
     }
 
 
+@app.get("/api/v1/runs/{run_id}/media/{clip_number}")
+def run_media(run_id: str, clip_number: int, request: Request) -> FileResponse:
+    viewer_id = _viewer_id_for_request(request)
+    run = _owned_run_or_404(run_id, viewer_id)
+    media_path = _clip_output_path_or_404(run, clip_number)
+    return FileResponse(media_path, headers={"Cache-Control": "private, max-age=31536000, immutable"})
+
+
+@app.get("/api/v1/runs/{run_id}/thumbnail/{clip_number}")
+def run_thumbnail(run_id: str, clip_number: int, request: Request) -> FileResponse:
+    viewer_id = _viewer_id_for_request(request)
+    run = _owned_run_or_404(run_id, viewer_id)
+    media_path = _clip_output_path_or_404(run, clip_number)
+    thumbnail_path = ensure_thumbnail(media_path)
+    if thumbnail_path is None or not thumbnail_path.exists():
+        raise HTTPException(status_code=500, detail="Thumbnail unavailable")
+
+    return FileResponse(
+        thumbnail_path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
+    )
+
+
 @app.get("/api/v1/runs")
 def list_runs(
+    request: Request,
+    response: Response,
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> dict:
-    runs = _store().list_runs(limit=limit, offset=offset)
+    viewer_id = _viewer_id_for_request(request, response)
+    runs = _store().list_runs(viewer_id=viewer_id, limit=limit, offset=offset)
     return {
         "items": [_run_response(run) for run in runs],
         "count": len(runs),
@@ -188,26 +320,24 @@ def list_runs(
 
 
 @app.post("/api/v1/runs", status_code=201)
-def create_run(payload: CreateRunRequest) -> dict:
+def create_run(payload: CreateRunRequest, request: Request, response: Response) -> dict:
+    viewer_id = _viewer_id_for_request(request, response)
     payload_dict = payload.model_dump()
     url = payload_dict.pop("url")
-    run = _store().create_run(url=url, options=payload_dict)
+    run = _store().create_run(viewer_id=viewer_id, url=url, options=payload_dict)
     return _run_response(run)
 
 
 @app.get("/api/v1/runs/{run_id}")
-def get_run(run_id: str) -> dict:
-    run = _store().get_run(run_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
-    return _run_response(run)
+def get_run(run_id: str, request: Request, response: Response) -> dict:
+    viewer_id = _viewer_id_for_request(request, response)
+    return _run_response(_owned_run_or_404(run_id, viewer_id))
 
 
 @app.get("/api/v1/runs/{run_id}/result")
-def get_run_result(run_id: str) -> dict:
-    run = _store().get_run(run_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
+def get_run_result(run_id: str, request: Request, response: Response) -> dict:
+    viewer_id = _viewer_id_for_request(request, response)
+    run = _owned_run_or_404(run_id, viewer_id)
 
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Run is {run['status']}, result not ready")
@@ -215,18 +345,56 @@ def get_run_result(run_id: str) -> dict:
     if not run.get("result"):
         raise HTTPException(status_code=500, detail="Result missing")
 
-    return _decorate_result(run["result"])
+    return _decorate_result(run_id, run["result"])
 
 
 @app.post("/api/v1/runs/{run_id}/cancel")
-def cancel_run(run_id: str) -> dict:
-    run = _store().get_run(run_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
+def cancel_run(run_id: str, request: Request, response: Response) -> dict:
+    viewer_id = _viewer_id_for_request(request, response)
+    run = _owned_run_or_404(run_id, viewer_id)
 
     if run["status"] == "queued":
-        canceled = _store().cancel_run(run_id)
+        canceled = _store().cancel_run(run_id, viewer_id=viewer_id)
         if canceled:
-            return _run_response(_store().get_run(run_id))
+            updated = _store().get_run(run_id, viewer_id=viewer_id)
+            if updated:
+                return _run_response(updated)
 
     raise HTTPException(status_code=409, detail="Only queued runs can be canceled")
+
+
+@app.post("/api/v1/runs/{run_id}/regenerate")
+def regenerate_run(run_id: str, request: Request, response: Response) -> dict:
+    viewer_id = _viewer_id_for_request(request, response)
+    run = _owned_run_or_404(run_id, viewer_id)
+
+    if run["status"] in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="Only terminal runs can be regenerated")
+
+    try:
+        clear_regenerable_outputs(run.get("output_dir"))
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    next_options = dict(run.get("options") or {})
+    next_options["llm_model"] = DEFAULT_ALPHA_MODEL
+
+    result = run.get("result") or {}
+    video_info = dict(result.get("video_info") or {})
+    source_video_path = video_info.get("path")
+    if source_video_path and Path(source_video_path).expanduser().exists():
+        next_options["source_video_path"] = source_video_path
+        next_options["source_video_info"] = {
+            key: value
+            for key, value in video_info.items()
+            if key in {"path", "title", "duration", "channel", "description", "upload_date"}
+        }
+    else:
+        next_options.pop("source_video_path", None)
+        next_options.pop("source_video_info", None)
+
+    requeued = _store().requeue_run(run_id, options=next_options, viewer_id=viewer_id)
+    if not requeued:
+        raise HTTPException(status_code=409, detail="Run could not be regenerated")
+
+    return _run_response(requeued)

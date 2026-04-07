@@ -1,6 +1,5 @@
-"""Utility functions for BoK."""
+"""Utility functions for YouTube to Shorts AI."""
 
-import os
 import re
 import json
 from pathlib import Path

@@ -1,15 +1,29 @@
-"""Runtime configuration for the local BoK web server."""
+"""Compatibility layer around runtime configuration."""
 
-from pathlib import Path
+from app_config import (
+    DB_PATH,
+    DEFAULT_ALPHA_MODEL,
+    DATA_DIR,
+    DOWNLOADS_DIR,
+    OUTPUT_DIR,
+    PROJECT_NAME,
+    PROJECT_ROOT,
+    RUNTIME_ROOT,
+    SHARED_ROOT,
+    UI_DIR,
+    WHISPER_MODELS,
+)
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = PROJECT_ROOT / "data"
-DB_PATH = DATA_DIR / "bok.sqlite3"
-OUTPUT_DIR = PROJECT_ROOT / "output"
-DOWNLOADS_DIR = PROJECT_ROOT / "downloads"
-UI_DIR = PROJECT_ROOT / "ui"
-
-WHISPER_MODELS = ("tiny", "base", "small", "medium", "large")
-
-for required_dir in (DATA_DIR, OUTPUT_DIR, DOWNLOADS_DIR):
-    required_dir.mkdir(parents=True, exist_ok=True)
+__all__ = [
+    "DB_PATH",
+    "DEFAULT_ALPHA_MODEL",
+    "DATA_DIR",
+    "DOWNLOADS_DIR",
+    "OUTPUT_DIR",
+    "PROJECT_NAME",
+    "PROJECT_ROOT",
+    "RUNTIME_ROOT",
+    "SHARED_ROOT",
+    "UI_DIR",
+    "WHISPER_MODELS",
+]

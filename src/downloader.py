@@ -1,18 +1,18 @@
 """Video downloader module using yt-dlp."""
 
-import os
 from pathlib import Path
 from typing import Optional
 import yt_dlp
 from yt_dlp.utils import DownloadError
 
+from app_config import DOWNLOADS_DIR, get_env
 from .utils import sanitize_filename, ensure_dir
 
 
 class Downloader:
     """Downloads videos from YouTube using yt-dlp."""
 
-    def __init__(self, output_dir: str = "./downloads"):
+    def __init__(self, output_dir: str = str(DOWNLOADS_DIR)):
         self.output_dir = ensure_dir(output_dir)
 
     def download(self, url: str, filename: Optional[str] = None) -> dict:
@@ -47,7 +47,7 @@ class Downloader:
             'extractor_retries': 3,
         }
 
-        cookiefile = os.getenv("BOK_YTDLP_COOKIEFILE")
+        cookiefile = get_env("YTSAI_YTDLP_COOKIEFILE")
         if cookiefile:
             ydl_opts['cookiefile'] = cookiefile
 
@@ -60,7 +60,7 @@ class Downloader:
                 raise RuntimeError(
                     "YouTube returned HTTP 403 during download. "
                     "This video may need browser cookies or may block this format. "
-                    "Set BOK_YTDLP_COOKIEFILE=/absolute/path/to/cookies.txt and retry."
+                    "Set YTSAI_YTDLP_COOKIEFILE=/absolute/path/to/cookies.txt and retry."
                 ) from exc
             raise RuntimeError(f"Failed to download video: {message}") from exc
 
@@ -93,7 +93,7 @@ class Downloader:
         if not actual_path.exists():
             raise FileNotFoundError(
                 "Download finished but no local video file was found. "
-                "If you saw a 403/Forbidden error, retry with BOK_YTDLP_COOKIEFILE set."
+                "If you saw a 403/Forbidden error, retry with YTSAI_YTDLP_COOKIEFILE set."
             )
         if actual_path.stat().st_size == 0:
             raise RuntimeError(
@@ -111,7 +111,7 @@ class Downloader:
         }
 
 
-def download_video(url: str, output_dir: str = "./downloads") -> dict:
+def download_video(url: str, output_dir: str = str(DOWNLOADS_DIR)) -> dict:
     """Convenience function to download a video."""
     downloader = Downloader(output_dir)
     return downloader.download(url)

@@ -1,2 +1,2 @@
 # src/__init__.py
-"""BoK - Bump of Knowledge: Viral clip generator."""
+"""YouTube to Shorts AI: local clip generation pipeline."""

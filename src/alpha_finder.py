@@ -1,27 +1,26 @@
-"""Alpha Finder module - LLM-based viral clip detection."""
+"""Alpha Finder module for AI-driven clip selection."""
 
-import os
 import json
 from pathlib import Path
 from typing import Optional
 from openai import OpenAI
-from dotenv import load_dotenv
 
+from app_config import DEFAULT_ALPHA_MODEL, load_runtime_env
 from .utils import load_json, save_json, parse_timestamp, format_timestamp
 
 # Load environment variables
-load_dotenv()
+load_runtime_env()
 
 
 class AlphaFinder:
     """Uses LLM to find viral-worthy clips in transcripts."""
 
-    def __init__(self, model: str = "gpt-4o"):
+    def __init__(self, model: str = DEFAULT_ALPHA_MODEL):
         """
         Initialize AlphaFinder.
 
         Args:
-            model: OpenAI model to use (gpt-4o, gpt-4-turbo, etc.)
+            model: OpenAI model to use for alpha selection
         """
         self.model = model
         self.client = OpenAI()
@@ -143,7 +142,7 @@ Remember to output valid JSON only, no other text."""
 def find_alpha_clips(
     transcript_path: str,
     output_path: Optional[str] = None,
-    model: str = "gpt-4o",
+    model: str = DEFAULT_ALPHA_MODEL,
 ) -> dict:
     """Convenience function to find viral clips in a transcript."""
     finder = AlphaFinder(model=model)
